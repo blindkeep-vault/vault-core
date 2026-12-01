@@ -32,17 +32,135 @@ pub fn derive_drop_wrapping_key(mnemonic: &str, version: i32) -> Zeroizing<[u8; 
     out
 }
 
-/// Wrap a 32-byte drop key: encrypt with wrapping key (V1 with AAD), return nonce(24) || ciphertext.
-pub fn wrap_drop_key(wrapping_key: &[u8; 32], drop_key: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {
-    let enc = crate::crypto::encrypt_item_v1(wrapping_key, drop_key, b"drop-wrap")?;
-    let mut out = Vec::with_capacity(24 + enc.ciphertext.len());
+// --- Drop wire format (#266) ---
+//
+// Anonymous drops are written by four clients, and until #266 each had
+// its own framing, so none of them could open another's drops. vault-core
+// is now the one implementation: vault-cli and vault-python call it
+// directly, vault-ui through vault-wasm and vault-mobile through its FFI.
+//
+// The canonical format is the one vault-ui wrote, because it created most
+// of the drops in existence. Both the blob and the wrapped key use the V1
+// concatenated framing every other vault-core blob uses:
+//
+//     0x01 || nonce(24) || 0x01 || AEAD ciphertext
+//
+// with an empty AAD. The blob plaintext is padded with
+// `padding::pad_plaintext`. Neither key is reused for anything else (the
+// drop key is fresh per drop, the wrapping key is derived from a
+// per-drop mnemonic), so AAD would add no context binding here.
+//
+// The readers also accept the formats older clients wrote, because old
+// vault-cli and vault-mobile builds keep writing them for as long as
+// people run them. Trying each candidate framing in turn is safe:
+// XChaCha20-Poly1305 authenticates, so a blob parsed with the wrong
+// framing fails to decrypt rather than yielding wrong plaintext.
+
+/// The framing byte that opens a canonical drop blob or wrapped key, and
+/// the version byte that opens its ciphertext.
+const DROP_V1: u8 = 0x01;
+/// AAD of the legacy vault-cli drop blob.
+const LEGACY_CLI_BLOB_AAD: &[u8] = b"drop-blob";
+/// AAD of the legacy vault-core wrapped drop key.
+const LEGACY_WRAP_AAD: &[u8] = b"drop-wrap";
+
+/// Encrypt under `key` in the canonical drop framing.
+fn seal_canonical(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let enc = crate::crypto::encrypt_item_v1(key, plaintext, b"")?;
+    // `enc.ciphertext` already starts with its own 0x01 version byte.
+    let mut out = Vec::with_capacity(1 + 24 + enc.ciphertext.len());
+    out.push(DROP_V1);
     out.extend_from_slice(&enc.nonce);
     out.extend_from_slice(&enc.ciphertext);
     Ok(out)
 }
 
-/// Unwrap a drop key from nonce(24) || ciphertext format.
-/// Supports both V0 (legacy) and V1 formats.
+/// Decrypt the canonical framing. Requires both version bytes, so a blob
+/// in another framing never reaches the AEAD on this path.
+fn open_canonical(key: &[u8; 32], data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if data.len() <= 26 || data[0] != DROP_V1 || data[25] != DROP_V1 {
+        return None;
+    }
+    crate::crypto::decrypt_item_auto(key, &data[25..], &data[1..25], b"").ok()
+}
+
+/// Decrypt `nonce(24) || 0x01 || ciphertext` with `aad`: the framing of
+/// the legacy vault-cli blob and the legacy vault-core wrapped key.
+fn open_legacy_nonce_first(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if data.len() <= 25 || data[24] != DROP_V1 {
+        return None;
+    }
+    crate::crypto::decrypt_item_auto(key, &data[24..], &data[..24], aad).ok()
+}
+
+/// Encrypt a drop payload into the canonical drop blob. Pads first, so
+/// callers pass the plain envelope.
+pub fn encrypt_drop_blob(drop_key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    seal_canonical(drop_key, &crate::padding::pad_plaintext(payload))
+}
+
+/// Why [`decrypt_drop_blob`] failed.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DropBlobError {
+    /// No known framing authenticated under this key: wrong key, or a
+    /// blob that is corrupt or was tampered with.
+    #[error("decryption failed")]
+    Decryption,
+    /// The blob authenticated but its padding didn't parse. Only a writer
+    /// bug or a corrupt payload gets here.
+    #[error("padding invalid: {0}")]
+    Padding(crate::padding::PadError),
+}
+
+/// Decrypt a drop blob and remove its padding.
+///
+/// Accepts, in order:
+///
+/// 1. the canonical framing (see the module notes), padded. Written by
+///    vault-ui, and by every client from #266 on.
+/// 2. legacy vault-mobile: `0x01 || nonce(24) || ciphertext`, with the
+///    ciphertext's own version byte stripped, an empty AAD, and **no
+///    padding**, so the plaintext is returned as is.
+/// 3. legacy vault-cli: `nonce(24) || 0x01 || ciphertext`, AAD
+///    `drop-blob`, padded.
+///
+/// Padding is checked strictly wherever the writer padded. A drop key is
+/// fresh per drop, so a blob that authenticates was produced by one of
+/// these writers, and a bad length prefix means corruption rather than a
+/// legacy unpadded cohort.
+pub fn decrypt_drop_blob(
+    drop_key: &[u8; 32],
+    blob: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, DropBlobError> {
+    let strict_unpad = |padded: Zeroizing<Vec<u8>>| {
+        crate::padding::unpad(&padded)
+            .map(|plain| Zeroizing::new(plain.to_vec()))
+            .map_err(DropBlobError::Padding)
+    };
+    if let Some(padded) = open_canonical(drop_key, blob) {
+        return strict_unpad(padded);
+    }
+    if blob.len() > 25 && blob[0] == DROP_V1 {
+        if let Ok(plain) = crate::crypto::decrypt_item(drop_key, &blob[25..], &blob[1..25]) {
+            return Ok(plain);
+        }
+    }
+    if let Some(padded) = open_legacy_nonce_first(drop_key, blob, LEGACY_CLI_BLOB_AAD) {
+        return strict_unpad(padded);
+    }
+    Err(DropBlobError::Decryption)
+}
+
+/// Wrap a 32-byte drop key under the mnemonic-derived wrapping key, in
+/// the canonical drop framing.
+pub fn wrap_drop_key(wrapping_key: &[u8; 32], drop_key: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {
+    seal_canonical(wrapping_key, drop_key)
+}
+
+/// Unwrap a drop key. Accepts the canonical framing, and the legacy
+/// vault-core framing `nonce(24) || 0x01 || ciphertext` with AAD
+/// `drop-wrap` that vault-cli, vault-mobile and vault-python wrote before
+/// #266.
 pub fn unwrap_drop_key(
     wrapping_key: &[u8; 32],
     wrapped: &[u8],
@@ -50,9 +168,9 @@ pub fn unwrap_drop_key(
     if wrapped.len() < 25 {
         return Err(CryptoError::InvalidKeyLength);
     }
-    let nonce = &wrapped[..24];
-    let ciphertext = &wrapped[24..];
-    let plain = crate::crypto::decrypt_item_auto(wrapping_key, ciphertext, nonce, b"drop-wrap")?;
+    let plain = open_canonical(wrapping_key, wrapped)
+        .or_else(|| open_legacy_nonce_first(wrapping_key, wrapped, LEGACY_WRAP_AAD))
+        .ok_or(CryptoError::DecryptionFailed)?;
     if plain.len() != 32 {
         return Err(CryptoError::InvalidKeyLength);
     }
@@ -172,6 +290,171 @@ mod tests {
         let wrapped = wrap_drop_key(&wrapping_key, &drop_key).unwrap();
         let recovered = unwrap_drop_key(&wrapping_key, &wrapped).unwrap();
         assert_eq!(*recovered, drop_key);
+    }
+
+    // --- #266: the drop wire format ---
+
+    /// The canonical blob is `0x01 || nonce || 0x01 || ct` over the padded
+    /// payload, the exact bytes vault-ui's `encryptAndConcatV1` produced,
+    /// so every vault-ui drop already in storage reads back.
+    #[test]
+    fn drop_blob_roundtrip_in_canonical_framing() {
+        let key = [7u8; 32];
+        let payload = b"envelope bytes";
+        let blob = encrypt_drop_blob(&key, payload).unwrap();
+        assert_eq!(blob[0], 0x01, "framing version byte");
+        assert_eq!(blob[25], 0x01, "ciphertext version byte");
+        let padded_len = crate::padding::pad_plaintext(payload).len();
+        assert_eq!(
+            blob.len(),
+            1 + 24 + 1 + padded_len + 16,
+            "padded before sealing"
+        );
+        assert_eq!(&decrypt_drop_blob(&key, &blob).unwrap()[..], payload);
+    }
+
+    /// A blob built the way vault-ui built it before #266, independently
+    /// of `encrypt_drop_blob`.
+    #[test]
+    fn drop_blob_reads_pre_266_vault_ui_blob() {
+        let key = [8u8; 32];
+        let payload = b"from the browser";
+        let enc =
+            crate::crypto::encrypt_item_v1(&key, &crate::padding::pad_plaintext(payload), b"")
+                .unwrap();
+        let mut blob = vec![0x01];
+        blob.extend_from_slice(&enc.nonce);
+        blob.extend_from_slice(&enc.ciphertext);
+        assert_eq!(&decrypt_drop_blob(&key, &blob).unwrap()[..], payload);
+    }
+
+    /// vault-cli before #266: `nonce || 0x01 || ct`, AAD `drop-blob`.
+    fn legacy_cli_blob(key: &[u8; 32], payload: &[u8]) -> (Vec<u8>, [u8; 24]) {
+        let enc = crate::crypto::encrypt_item_v1(
+            key,
+            &crate::padding::pad_plaintext(payload),
+            b"drop-blob",
+        )
+        .unwrap();
+        let mut blob = enc.nonce.to_vec();
+        blob.extend_from_slice(&enc.ciphertext);
+        (blob, enc.nonce)
+    }
+
+    #[test]
+    fn drop_blob_reads_legacy_vault_cli_blob() {
+        let key = [9u8; 32];
+        let (blob, _) = legacy_cli_blob(&key, b"from the cli");
+        assert_eq!(
+            &decrypt_drop_blob(&key, &blob).unwrap()[..],
+            b"from the cli"
+        );
+    }
+
+    /// A legacy vault-cli blob whose random nonce starts with 0x01 looks
+    /// like the vault-mobile framing at byte 0. The mobile attempt must
+    /// fail to authenticate and fall through, not swallow it.
+    #[test]
+    fn drop_blob_reads_legacy_vault_cli_blob_whose_nonce_starts_with_0x01() {
+        let key = [10u8; 32];
+        let blob = (0..10_000)
+            .map(|_| legacy_cli_blob(&key, b"ambiguous cli"))
+            .find(|(_, nonce)| nonce[0] == 0x01)
+            .expect("1 in 256 nonces start with 0x01")
+            .0;
+        assert_eq!(
+            &decrypt_drop_blob(&key, &blob).unwrap()[..],
+            b"ambiguous cli"
+        );
+    }
+
+    /// vault-mobile before #266: `0x01 || nonce || raw_aead` with the
+    /// ciphertext's version byte stripped, empty AAD, no padding.
+    fn legacy_mobile_blob(key: &[u8; 32], payload: &[u8]) -> Vec<u8> {
+        let enc = crate::crypto::encrypt_item_v1(key, payload, b"").unwrap();
+        let mut blob = vec![0x01];
+        blob.extend_from_slice(&enc.nonce);
+        blob.extend_from_slice(&enc.ciphertext[1..]);
+        blob
+    }
+
+    #[test]
+    fn drop_blob_reads_legacy_vault_mobile_blob_unpadded() {
+        let key = [11u8; 32];
+        let blob = legacy_mobile_blob(&key, b"from the phone");
+        assert_eq!(
+            &decrypt_drop_blob(&key, &blob).unwrap()[..],
+            b"from the phone"
+        );
+    }
+
+    /// A legacy mobile blob whose raw ciphertext starts with 0x01 passes
+    /// the canonical framing check. The canonical attempt must fail to
+    /// authenticate and fall through to the mobile one.
+    #[test]
+    fn drop_blob_reads_legacy_vault_mobile_blob_whose_ciphertext_starts_with_0x01() {
+        let key = [12u8; 32];
+        let blob = (0..10_000)
+            .map(|_| legacy_mobile_blob(&key, b"ambiguous phone"))
+            .find(|b| b[25] == 0x01)
+            .expect("1 in 256 ciphertexts start with 0x01");
+        assert_eq!(
+            &decrypt_drop_blob(&key, &blob).unwrap()[..],
+            b"ambiguous phone"
+        );
+    }
+
+    #[test]
+    fn drop_blob_wrong_key_is_a_decryption_error() {
+        let blob = encrypt_drop_blob(&[1u8; 32], b"secret").unwrap();
+        assert_eq!(
+            decrypt_drop_blob(&[2u8; 32], &blob),
+            Err(DropBlobError::Decryption)
+        );
+    }
+
+    /// A canonical blob that authenticates but wasn't padded is corrupt,
+    /// not legacy: no writer of the canonical framing skips padding.
+    #[test]
+    fn drop_blob_bad_padding_is_a_padding_error() {
+        let key = [13u8; 32];
+        let blob = seal_canonical(&key, &[0xff; 40]).unwrap();
+        assert!(matches!(
+            decrypt_drop_blob(&key, &blob),
+            Err(DropBlobError::Padding(_))
+        ));
+    }
+
+    #[test]
+    fn wrap_drop_key_uses_canonical_framing() {
+        let wrapped = wrap_drop_key(&[3u8; 32], &[4u8; 32]).unwrap();
+        assert_eq!(wrapped.len(), 1 + 24 + 1 + 32 + 16);
+        assert_eq!((wrapped[0], wrapped[25]), (0x01, 0x01));
+    }
+
+    /// vault-core before #266 (so vault-cli, vault-mobile, vault-python):
+    /// `nonce || 0x01 || ct`, AAD `drop-wrap`.
+    #[test]
+    fn unwrap_drop_key_reads_legacy_vault_core_wrap() {
+        let wrapping_key = [5u8; 32];
+        let drop_key = [6u8; 32];
+        let enc = crate::crypto::encrypt_item_v1(&wrapping_key, &drop_key, b"drop-wrap").unwrap();
+        let mut wrapped = enc.nonce.to_vec();
+        wrapped.extend_from_slice(&enc.ciphertext);
+        assert_eq!(*unwrap_drop_key(&wrapping_key, &wrapped).unwrap(), drop_key);
+    }
+
+    /// vault-ui before #266 wrapped with its own `encryptAndConcatV1`,
+    /// which is the canonical framing.
+    #[test]
+    fn unwrap_drop_key_reads_pre_266_vault_ui_wrap() {
+        let wrapping_key = [14u8; 32];
+        let drop_key = [15u8; 32];
+        let enc = crate::crypto::encrypt_item_v1(&wrapping_key, &drop_key, b"").unwrap();
+        let mut wrapped = vec![0x01];
+        wrapped.extend_from_slice(&enc.nonce);
+        wrapped.extend_from_slice(&enc.ciphertext);
+        assert_eq!(*unwrap_drop_key(&wrapping_key, &wrapped).unwrap(), drop_key);
     }
 
     #[test]

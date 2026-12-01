@@ -410,6 +410,24 @@ pub fn unwrap_drop_key_impl(
         .map_err(|e| e.to_string())
 }
 
+/// Encrypt a drop payload into the canonical drop blob (#266). Pads
+/// internally; pass the plain envelope.
+#[cfg(feature = "drops")]
+pub fn encrypt_drop_blob_impl(drop_key: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+    let dk = bytes_to_key32(drop_key, "drop key")?;
+    crate::drops::encrypt_drop_blob(&dk, payload).map_err(|e| e.to_string())
+}
+
+/// Decrypt and unpad a drop blob in any framing a client has written
+/// (#266). The error string starts with `padding invalid` when the blob
+/// authenticated but its padding didn't parse, so a UI can tell a
+/// corrupt drop from a wrong key.
+#[cfg(feature = "drops")]
+pub fn decrypt_drop_blob_impl(drop_key: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    let dk = bytes_to_key32(drop_key, "drop key")?;
+    crate::drops::decrypt_drop_blob(&dk, blob).map_err(|e| e.to_string())
+}
+
 #[cfg(feature = "drops")]
 pub fn generate_bip39_mnemonic_impl() -> String {
     crate::drops::generate_bip39_mnemonic()
