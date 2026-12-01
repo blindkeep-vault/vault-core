@@ -410,6 +410,24 @@ pub fn unwrap_drop_key_impl(
         .map_err(|e| e.to_string())
 }
 
+/// Encrypt into the V1 concatenated framing
+/// (`0x01 || nonce || 0x01 || ct`). See [`crate::crypto::encrypt_concat_v1`].
+pub fn encrypt_concat_v1_impl(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    let k = bytes_to_key32(key, "key")?;
+    crate::crypto::encrypt_concat_v1(&k, plaintext, aad).map_err(|e| e.to_string())
+}
+
+/// Decrypt a V0 or V1 concatenated blob, dispatching on the first byte.
+/// See [`crate::crypto::decrypt_concat_auto`].
+pub fn decrypt_concat_auto_impl(
+    key: &[u8],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let k = bytes_to_key32(key, "key")?;
+    crate::crypto::decrypt_concat_auto(&k, data, aad).map_err(|e| e.to_string())
+}
+
 /// Encrypt a drop payload into the canonical drop blob (#266). Pads
 /// internally; pass the plain envelope.
 #[cfg(feature = "drops")]

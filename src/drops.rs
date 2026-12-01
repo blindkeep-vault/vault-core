@@ -66,22 +66,13 @@ const LEGACY_WRAP_AAD: &[u8] = b"drop-wrap";
 
 /// Encrypt under `key` in the canonical drop framing.
 fn seal_canonical(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let enc = crate::crypto::encrypt_item_v1(key, plaintext, b"")?;
-    // `enc.ciphertext` already starts with its own 0x01 version byte.
-    let mut out = Vec::with_capacity(1 + 24 + enc.ciphertext.len());
-    out.push(DROP_V1);
-    out.extend_from_slice(&enc.nonce);
-    out.extend_from_slice(&enc.ciphertext);
-    Ok(out)
+    crate::crypto::encrypt_concat_v1(key, plaintext, b"")
 }
 
 /// Decrypt the canonical framing. Requires both version bytes, so a blob
 /// in another framing never reaches the AEAD on this path.
 fn open_canonical(key: &[u8; 32], data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
-    if data.len() <= 26 || data[0] != DROP_V1 || data[25] != DROP_V1 {
-        return None;
-    }
-    crate::crypto::decrypt_item_auto(key, &data[25..], &data[1..25], b"").ok()
+    crate::crypto::decrypt_concat_v1(key, data, b"").ok()
 }
 
 /// Decrypt `nonce(24) || 0x01 || ciphertext` with `aad`: the framing of

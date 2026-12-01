@@ -348,6 +348,64 @@ pub fn decrypt_item_auto(
     }
 }
 
+/// Encrypt into the V1 concatenated framing every client stores:
+///
+/// ```text
+/// 0x01 || nonce(24) || 0x01 || AEAD ciphertext
+/// ```
+///
+/// The first `0x01` frames the blob, the second is the ciphertext's own
+/// version byte. vault-mobile once dropped the second one, so nothing else
+/// could read what it wrote (#336); this is the one implementation now.
+pub fn encrypt_concat_v1(
+    key: &[u8; KEY_LEN],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let enc = encrypt_item_v1(key, plaintext, aad)?;
+    let mut out = Vec::with_capacity(1 + NONCE_LEN + enc.ciphertext.len());
+    out.push(CIPHERTEXT_V1);
+    out.extend_from_slice(&enc.nonce);
+    out.extend_from_slice(&enc.ciphertext);
+    Ok(out)
+}
+
+/// Decrypt the V1 concatenated framing written by [`encrypt_concat_v1`].
+///
+/// Strict: both version bytes must be present, so a blob in any other
+/// framing fails here instead of reaching a fallback.
+pub fn decrypt_concat_v1(
+    key: &[u8; KEY_LEN],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if data.len() <= 1 + NONCE_LEN + 1
+        || data[0] != CIPHERTEXT_V1
+        || data[1 + NONCE_LEN] != CIPHERTEXT_V1
+    {
+        return Err(CryptoError::DecryptionFailed);
+    }
+    decrypt_item_auto(key, &data[1 + NONCE_LEN..], &data[1..1 + NONCE_LEN], aad)
+}
+
+/// Decrypt a concatenated blob of either version, dispatching on the
+/// first byte as vault-ui's `decryptConcatAuto` does: `0x01` is V1 (read
+/// strictly by [`decrypt_concat_v1`]), anything else V0 (`nonce(24) ||
+/// ciphertext`, no AAD). No cross-version retry.
+pub fn decrypt_concat_auto(
+    key: &[u8; KEY_LEN],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    match data.first() {
+        Some(&CIPHERTEXT_V1) => decrypt_concat_v1(key, data, aad),
+        Some(_) if data.len() > NONCE_LEN => {
+            decrypt_item(key, &data[NONCE_LEN..], &data[..NONCE_LEN])
+        }
+        _ => Err(CryptoError::DecryptionFailed),
+    }
+}
+
 /// Wrap an item key for a recipient using X25519 with key-bound HKDF and AAD.
 /// HKDF salt = ephemeral_pubkey(32) || recipient_pubkey(32).
 /// AAD on inner encryption = same 64-byte salt.
@@ -726,6 +784,60 @@ mod tests {
         // Empty
         let result = decrypt_item(&key, &encrypted.ciphertext, &[]);
         assert!(matches!(result, Err(CryptoError::InvalidNonceLength)));
+    }
+
+    #[test]
+    fn concat_v1_roundtrip_and_framing() {
+        let key = [7u8; 32];
+        let blob = encrypt_concat_v1(&key, b"secret", b"item:u1").unwrap();
+        assert_eq!(blob[0], CIPHERTEXT_V1);
+        assert_eq!(blob[1 + NONCE_LEN], CIPHERTEXT_V1);
+        let plain = decrypt_concat_v1(&key, &blob, b"item:u1").unwrap();
+        assert_eq!(&plain[..], b"secret");
+        assert!(decrypt_concat_v1(&key, &blob, b"item:u2").is_err());
+    }
+
+    #[test]
+    fn concat_auto_reads_v0_and_v1() {
+        let key = [9u8; 32];
+        let v1 = encrypt_concat_v1(&key, b"one", b"master:u").unwrap();
+        assert_eq!(
+            &decrypt_concat_auto(&key, &v1, b"master:u").unwrap()[..],
+            b"one"
+        );
+        // A V0 blob whose random nonce starts with 0x01 is read as V1 and
+        // fails; that ambiguity is why rows now carry a format_version.
+        let blob = loop {
+            let v0 = encrypt_item(&key, b"zero").unwrap();
+            if v0.nonce[0] != CIPHERTEXT_V1 {
+                let mut b = v0.nonce.to_vec();
+                b.extend_from_slice(&v0.ciphertext);
+                break b;
+            }
+        };
+        assert_eq!(
+            &decrypt_concat_auto(&key, &blob, b"ignored").unwrap()[..],
+            b"zero"
+        );
+        assert!(decrypt_concat_auto(&key, &[], b"").is_err());
+    }
+
+    #[test]
+    fn concat_v1_rejects_stripped_framing() {
+        // The framing vault-mobile wrote before #336: the ciphertext's own
+        // version byte removed.
+        let key = [7u8; 32];
+        // Skip the 1-in-256 blob whose raw ciphertext starts with 0x01: the
+        // stripped form of that one is byte-identical to a canonical prefix.
+        let blob = loop {
+            let b = encrypt_concat_v1(&key, b"secret", b"").unwrap();
+            if b[2 + NONCE_LEN] != CIPHERTEXT_V1 {
+                break b;
+            }
+        };
+        let mut stripped = blob[..1 + NONCE_LEN].to_vec();
+        stripped.extend_from_slice(&blob[2 + NONCE_LEN..]);
+        assert!(decrypt_concat_v1(&key, &stripped, b"").is_err());
     }
 
     #[test]
