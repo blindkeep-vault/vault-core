@@ -446,6 +446,21 @@ pub fn decrypt_drop_blob_impl(drop_key: &[u8], blob: &[u8]) -> Result<Zeroizing<
     crate::drops::decrypt_drop_blob(&dk, blob).map_err(|e| e.to_string())
 }
 
+/// Open a claimed-drop or inbox item (#331). Returns (name, mime_type,
+/// file bytes); `mime_type` is empty when the sender gave none.
+#[cfg(feature = "drops")]
+#[allow(clippy::type_complexity)]
+pub fn decrypt_drop_item_impl(
+    item_key: &[u8],
+    blob: &[u8],
+    fallback_id: &str,
+) -> Result<(String, String, Zeroizing<Vec<u8>>), String> {
+    let ik = bytes_to_key32(item_key, "item key")?;
+    let item =
+        crate::drops::decrypt_drop_item(&ik, blob, fallback_id).map_err(|e| e.to_string())?;
+    Ok((item.name, item.mime_type.unwrap_or_default(), item.data))
+}
+
 #[cfg(feature = "drops")]
 pub fn generate_bip39_mnemonic_impl() -> String {
     crate::drops::generate_bip39_mnemonic()

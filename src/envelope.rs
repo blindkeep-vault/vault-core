@@ -188,6 +188,19 @@ pub fn build_envelope(filename: &str, data: &[u8], mime_type: &str) -> Vec<u8> {
     out
 }
 
+/// The JSON metadata of a binary envelope, if it has a well-formed header.
+/// See [`parse_envelope`] for the layout.
+pub fn envelope_meta(data: &[u8]) -> Option<serde_json::Value> {
+    if data.len() <= 4 {
+        return None;
+    }
+    let header_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if header_len == 0 || header_len >= 10240 || 4 + header_len > data.len() {
+        return None;
+    }
+    serde_json::from_slice(&data[4..4 + header_len]).ok()
+}
+
 /// Parse a binary envelope: 4-byte BE header length + JSON metadata + file bytes.
 /// Returns `(filename, file_data)`. Falls back to a default name if parsing fails.
 pub fn parse_envelope<'a>(data: &'a [u8], fallback_id: &str) -> (String, &'a [u8]) {

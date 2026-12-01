@@ -142,6 +142,46 @@ pub fn decrypt_drop_blob(
     Err(DropBlobError::Decryption)
 }
 
+/// A claimed drop or dead-drop inbox submission, opened (#331).
+#[derive(Debug)]
+pub struct DropItem {
+    /// The sender's filename, or `drop-<id prefix>` when the envelope
+    /// names none.
+    pub name: String,
+    /// The sender's MIME type, when the envelope carries one.
+    pub mime_type: Option<String>,
+    /// The file bytes.
+    pub data: Zeroizing<Vec<u8>>,
+}
+
+/// Open a vault item whose `source` is `drop` (a claimed anonymous drop)
+/// or `inbox` (a dead-drop inbox submission).
+///
+/// Claiming copies the drop's blob into the item unchanged, so the item's
+/// blob is in the drop format, not the item format: it decrypts with
+/// [`decrypt_drop_blob`] under the item key, and the plaintext is the
+/// binary envelope `[u32 BE meta len][JSON meta][file bytes]` rather than
+/// a JSON item envelope. Clients that read every item as JSON skipped
+/// these items silently, so they listed as "Untitled" or not at all
+/// (#331). `fallback_id` (normally the item id) names the file when the
+/// envelope doesn't.
+pub fn decrypt_drop_item(
+    item_key: &[u8; 32],
+    blob: &[u8],
+    fallback_id: &str,
+) -> Result<DropItem, DropBlobError> {
+    let plain = decrypt_drop_blob(item_key, blob)?;
+    let (name, data) = crate::envelope::parse_envelope(&plain, fallback_id);
+    let mime_type = crate::envelope::envelope_meta(&plain)
+        .and_then(|meta| meta["type"].as_str().map(str::to_string))
+        .filter(|t| !t.is_empty());
+    Ok(DropItem {
+        name,
+        mime_type,
+        data: Zeroizing::new(data.to_vec()),
+    })
+}
+
 /// Wrap a 32-byte drop key under the mnemonic-derived wrapping key, in
 /// the canonical drop framing.
 pub fn wrap_drop_key(wrapping_key: &[u8; 32], drop_key: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {
@@ -244,6 +284,36 @@ pub fn generate_bip39_mnemonic() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decrypt_drop_item_opens_a_claimed_drop() {
+        let key = [4u8; 32];
+        let envelope =
+            crate::envelope::build_envelope("report.pdf", b"%PDF-1.7", "application/pdf");
+        let blob = encrypt_drop_blob(&key, &envelope).unwrap();
+        let item = decrypt_drop_item(&key, &blob, "0123456789").unwrap();
+        assert_eq!(item.name, "report.pdf");
+        assert_eq!(item.mime_type.as_deref(), Some("application/pdf"));
+        assert_eq!(&item.data[..], b"%PDF-1.7");
+    }
+
+    #[test]
+    fn decrypt_drop_item_names_an_unnamed_file_after_the_item() {
+        let key = [4u8; 32];
+        let blob = encrypt_drop_blob(&key, b"no envelope here").unwrap();
+        let item = decrypt_drop_item(&key, &blob, "abcdef0123").unwrap();
+        assert_eq!(item.name, "drop-abcdef01");
+        assert_eq!(item.mime_type, None);
+        assert_eq!(&item.data[..], b"no envelope here");
+    }
+
+    #[test]
+    fn decrypt_drop_item_rejects_an_item_format_blob() {
+        // An ordinary item blob (AAD item:<user>) is not a drop.
+        let key = [4u8; 32];
+        let blob = crate::crypto::encrypt_concat_v1(&key, b"{}", b"item:u1").unwrap();
+        assert!(decrypt_drop_item(&key, &blob, "x").is_err());
+    }
 
     #[test]
     fn normalize_mnemonic_trims_and_lowercases() {
