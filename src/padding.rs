@@ -11,6 +11,10 @@ pub enum PadError {
     /// non-padded blob misrouted into a padded path.
     #[error("declared payload length {declared} exceeds available {available} bytes")]
     LengthOverrun { declared: usize, available: usize },
+    /// The prefix fits, but the input isn't the bucket size [`pad_plaintext`]
+    /// writes for that length. Only [`unpad_exact`] returns this.
+    #[error("{len} bytes is not the padded size for a {declared}-byte payload")]
+    NotBucketSized { declared: usize, len: usize },
 }
 
 /// Remove padding: extract original data using the 4-byte BE length prefix.
@@ -32,6 +36,35 @@ pub fn unpad(data: &[u8]) -> Result<&[u8], PadError> {
         });
     }
     Ok(&data[4..4 + len])
+}
+
+/// Remove padding, accepting only input [`pad_plaintext`] could have written:
+/// the prefix must fit **and** the input must be exactly
+/// `padded_size(declared)` bytes.
+///
+/// Every client has used one bucket rule since padding began (#267), so this
+/// tells padded input from unpadded input. [`unpad`] doesn't: it accepts any
+/// input whose first 4 bytes declare a length that fits, which an unpadded
+/// MP4, MOV or HEIC file does (`00 00 00 nn 'ftyp'`), and returns only the
+/// first few bytes of the file.
+pub fn unpad_exact(data: &[u8]) -> Result<&[u8], PadError> {
+    let payload = unpad(data)?;
+    if padded_size(payload.len()) != data.len() {
+        return Err(PadError::NotBucketSized {
+            declared: payload.len(),
+            len: data.len(),
+        });
+    }
+    Ok(payload)
+}
+
+/// [`unpad_exact`], or the input itself when it wasn't padded.
+///
+/// For readers that must still accept blobs written before their writer
+/// padded (#267). Unlike `unpad(d).unwrap_or(d)`, it never truncates an
+/// unpadded blob.
+pub fn unpad_or_raw(data: &[u8]) -> &[u8] {
+    unpad_exact(data).unwrap_or(data)
 }
 
 /// Calculate padded bucket size for a given plaintext length.
@@ -150,5 +183,48 @@ mod tests {
         // Edge case: prefix says 0 bytes — return empty slice, not error.
         let data = [0, 0, 0, 0, 0xAA, 0xBB];
         assert_eq!(unpad(&data), Ok(&[] as &[u8]));
+    }
+
+    #[test]
+    fn unpad_exact_accepts_every_bucket() {
+        for len in [0, 1, 1020, 1021, 5000, 16380, 16381, 70_000, 2_000_000] {
+            let data = vec![7u8; len];
+            let padded = pad_plaintext(&data);
+            assert_eq!(unpad_exact(&padded).unwrap(), &data[..], "len {len}");
+            assert_eq!(unpad_or_raw(&padded), &data[..], "len {len}");
+        }
+    }
+
+    // An unpadded MP4 starts with a box size that reads as a fitting
+    // length. `unpad` truncates it; the exact test keeps it whole (#267).
+    #[test]
+    fn unpad_or_raw_keeps_an_unpadded_mp4_whole() {
+        let mut mp4 = vec![0x00, 0x00, 0x00, 0x20];
+        mp4.extend_from_slice(b"ftypisom");
+        mp4.resize(3000, 0xAB);
+        assert_eq!(unpad(&mp4).unwrap().len(), 0x20);
+        assert!(matches!(
+            unpad_exact(&mp4),
+            Err(PadError::NotBucketSized {
+                declared: 0x20,
+                len: 3000
+            })
+        ));
+        assert_eq!(unpad_or_raw(&mp4), &mp4[..]);
+    }
+
+    #[test]
+    fn unpad_or_raw_keeps_legacy_json() {
+        let legacy = br#"{"name":"old","content":"v"}"#;
+        assert_eq!(unpad_or_raw(legacy), &legacy[..]);
+    }
+
+    #[test]
+    fn unpad_exact_rejects_a_trimmed_or_extended_blob() {
+        let padded = pad_plaintext(b"hello");
+        assert!(unpad_exact(&padded[..padded.len() - 1]).is_err());
+        let mut longer = padded.clone();
+        longer.push(0);
+        assert!(unpad_exact(&longer).is_err());
     }
 }

@@ -359,6 +359,12 @@ pub fn unpad_plaintext_impl(data: &[u8]) -> Vec<u8> {
     crate::padding::unpad(data).unwrap_or(data).to_vec()
 }
 
+/// FFI [`crate::padding::unpad_or_raw`]: the payload of a padded blob, or
+/// the blob itself when it wasn't padded. Never truncates (#267).
+pub fn unpad_or_raw_impl(data: &[u8]) -> Vec<u8> {
+    crate::padding::unpad_or_raw(data).to_vec()
+}
+
 /// Strict FFI unpad: propagates [`crate::padding::PadError`] as a string.
 ///
 /// Use from call sites that can prove every blob they read was written by a

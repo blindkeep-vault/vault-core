@@ -230,7 +230,8 @@ pub fn prepare_item_create(
         file_wrapped_key: None,
         file_nonce: None,
     };
-    let blob_json = serde_json::to_vec(&blob)?;
+    // Padded like every other item writer (#267).
+    let blob_json = crate::padding::pad_plaintext(&serde_json::to_vec(&blob)?);
 
     let item_key = random_key();
     let blob_aad = item_aad(user_id);
@@ -344,12 +345,16 @@ pub fn decrypt_granted_item(
     )?;
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, grantor_id)?;
+    // Every writer pads since #267, and vault-ui and Python always have;
+    // without this, a padded item fell through to the raw-text branch
+    // below with its length prefix and random tail.
+    let plaintext = crate::padding::unpad_or_raw(&decrypted);
 
     // Try parsing as SecretBlob; if it fails, wrap raw content
-    match serde_json::from_slice::<SecretBlob>(&decrypted) {
+    match serde_json::from_slice::<SecretBlob>(plaintext) {
         Ok(blob) => Ok(blob),
         Err(_) => {
-            let text = String::from_utf8_lossy(&decrypted).into_owned();
+            let text = String::from_utf8_lossy(plaintext).into_owned();
             Ok(SecretBlob {
                 name: String::new(),
                 content: Some(text),
@@ -527,12 +532,14 @@ pub fn encrypt_group(
     user_id: &str,
     name: &str,
 ) -> Result<(String, Vec<u8>, [u8; NONCE_LEN]), ClientError> {
-    let blob_json = serde_json::json!({ "name": name }).to_string();
+    // Padded like every other item writer (#267).
+    let blob_json =
+        crate::padding::pad_plaintext(serde_json::json!({ "name": name }).to_string().as_bytes());
     let g_aad = group_aad(user_id);
     let w_aad = wrap_aad(user_id);
 
     let group_key = random_key();
-    let blob_data = encrypt_blob_v1(&group_key, blob_json.as_bytes(), &g_aad)?;
+    let blob_data = encrypt_blob_v1(&group_key, &blob_json, &g_aad)?;
     let blob_b64 = STANDARD.encode(&blob_data);
 
     let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
@@ -572,7 +579,9 @@ pub fn decrypt_group_name(
         return Err(ClientError::Crypto(CryptoError::DecryptionFailed));
     };
 
-    let parsed: serde_json::Value = serde_json::from_slice(&plaintext)?;
+    // Groups written before #267 aren't padded.
+    let parsed: serde_json::Value =
+        serde_json::from_slice(crate::padding::unpad_or_raw(&plaintext))?;
     parsed["name"]
         .as_str()
         .map(|s| s.to_string())
@@ -1164,6 +1173,105 @@ mod tests {
 
         let name = decrypt_group_name(&mk, user_id, &wrapped_key, &nonce, &blob_b64).unwrap();
         assert_eq!(name, "My Group");
+    }
+
+    /// Decrypt a blob under its own key and return the raw plaintext,
+    /// to check how a writer framed it.
+    fn raw_plaintext(
+        mk: &MasterKey,
+        user_id: &str,
+        wrapped: &[u8],
+        nonce: &[u8],
+        blob_b64: &str,
+        aad: &[u8],
+    ) -> Vec<u8> {
+        let enc_key = crypto::derive_subkey(mk, b"vault-enc").unwrap();
+        let key = unwrap_item_key(&enc_key, wrapped, nonce, &wrap_aad(user_id)).unwrap();
+        let blob = STANDARD.decode(blob_b64).unwrap();
+        crypto::decrypt_item_auto(&key, &blob[25..], &blob[1..25], aad)
+            .unwrap()
+            .to_vec()
+    }
+
+    // #267: the CLI's secrets, env files and decisions were stored unpadded.
+    #[test]
+    fn prepare_item_create_pads() {
+        let mk = test_master_key();
+        let user_id = "pad-user";
+        let p = prepare_item_create(&mk, user_id, "label", "value", None).unwrap();
+        let raw = raw_plaintext(
+            &mk,
+            user_id,
+            &p.wrapped_key,
+            &p.nonce,
+            &p.encrypted_blob_b64,
+            &item_aad(user_id),
+        );
+        assert_eq!(raw.len(), 1024);
+        let blob: SecretBlob =
+            serde_json::from_slice(crate::padding::unpad_exact(&raw).unwrap()).unwrap();
+        assert_eq!(blob.secret_value(), Some("value"));
+    }
+
+    #[test]
+    fn encrypt_group_pads() {
+        let mk = test_master_key();
+        let user_id = "pad-user";
+        let (b64, wrapped, nonce) = encrypt_group(&mk, user_id, "Team").unwrap();
+        let raw = raw_plaintext(&mk, user_id, &wrapped, &nonce, &b64, &group_aad(user_id));
+        assert_eq!(
+            crate::padding::unpad_exact(&raw).unwrap(),
+            br#"{"name":"Team"}"#
+        );
+    }
+
+    // Groups the CLI wrote before #267 must stay readable.
+    #[test]
+    fn decrypt_group_name_reads_an_unpadded_group() {
+        let mk = test_master_key();
+        let user_id = "legacy-group";
+        let enc_key = crypto::derive_subkey(&mk, b"vault-enc").unwrap();
+        let group_key = random_key();
+        let blob = encrypt_blob_v1(&group_key, br#"{"name":"Old"}"#, &group_aad(user_id)).unwrap();
+        let wrapped = crypto::encrypt_item_v1(&enc_key, &*group_key, &wrap_aad(user_id)).unwrap();
+        let name = decrypt_group_name(
+            &mk,
+            user_id,
+            &wrapped.ciphertext,
+            &wrapped.nonce,
+            &STANDARD.encode(blob),
+        )
+        .unwrap();
+        assert_eq!(name, "Old");
+    }
+
+    // vault-ui has always padded its items. A grantee reading one through
+    // decrypt_granted_item got the padded buffer back as text.
+    #[test]
+    fn decrypt_granted_item_reads_a_padded_and_an_unpadded_item() {
+        let grantor = "grantor-267";
+        let (privkey, pubkey) = crypto::generate_x25519_keypair();
+        for padded in [true, false] {
+            let item_key = random_key();
+            let json = br#"{"name":"n","content":"secret"}"#;
+            let plain = if padded {
+                crate::padding::pad_plaintext(json)
+            } else {
+                json.to_vec()
+            };
+            let blob = encrypt_blob_v1(&item_key, &plain, &item_aad(grantor)).unwrap();
+            let grant = prepare_grant(&item_key, &pubkey).unwrap();
+            let got = decrypt_granted_item(
+                &privkey,
+                &pubkey,
+                &grant.ephemeral_pubkey,
+                &grant.grant_wrapped_key,
+                &blob,
+                grantor,
+            )
+            .unwrap();
+            assert_eq!(got.secret_value(), Some("secret"), "padded: {padded}");
+        }
     }
 
     #[test]
