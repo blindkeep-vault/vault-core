@@ -610,16 +610,30 @@ pub mod client_ops {
         .map_err(|e| e.to_string())
     }
 
-    /// Returns (auth_key_hex, public_key, encrypted_private_key, client_salt, master_key_bytes).
+    /// Returns (auth_key_hex, public_key, encrypted_private_key, client_salt,
+    /// encrypted_master_key, master_key_bytes). Send every field but the
+    /// master key to `POST /auth/register`.
+    #[allow(clippy::type_complexity)]
     pub fn prepare_registration_impl(
         password: &str,
-    ) -> Result<(String, Vec<u8>, Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>), String> {
+    ) -> Result<
+        (
+            String,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Zeroizing<Vec<u8>>,
+        ),
+        String,
+    > {
         let reg = crate::client::prepare_registration(password).map_err(|e| e.to_string())?;
         Ok((
             reg.auth_key_hex,
             reg.public_key.to_vec(),
             reg.encrypted_private_key,
             reg.client_salt,
+            reg.encrypted_master_key,
             Zeroizing::new(reg.master_key.as_bytes().to_vec()),
         ))
     }
@@ -798,10 +812,12 @@ pub mod client_ops {
     pub fn decrypt_private_key_from_master_impl(
         master_key: &[u8],
         encrypted_private_key: &[u8],
+        user_id: &str,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let mk = mk_from_bytes(master_key)?;
-        let pk = crate::client::decrypt_private_key_from_master(&mk, encrypted_private_key)
-            .map_err(|e| e.to_string())?;
+        let pk =
+            crate::client::decrypt_private_key_from_master(&mk, encrypted_private_key, user_id)
+                .map_err(|e| e.to_string())?;
         Ok(Zeroizing::new(pk.to_vec()))
     }
 

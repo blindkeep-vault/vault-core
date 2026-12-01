@@ -71,11 +71,15 @@ pub struct RegistrationPayload {
     pub auth_key_hex: String,
     /// X25519 public key.
     pub public_key: [u8; 32],
-    /// Encrypted private key: nonce(24) || ciphertext.
+    /// The private key under the master key's `vault-enc` subkey, in the
+    /// V1 concatenated framing with AAD `privkey`.
     pub encrypted_private_key: Vec<u8>,
     /// Random 16-byte client salt.
     pub client_salt: Vec<u8>,
-    /// The derived master key (caller may need it for subsequent operations).
+    /// The master key under the password's `vault-enc` subkey, in the V1
+    /// concatenated framing with an empty AAD.
+    pub encrypted_master_key: Vec<u8>,
+    /// The new account's random master key.
     pub master_key: MasterKey,
 }
 
@@ -428,28 +432,39 @@ pub fn prepare_file_item(
 
 /// Prepare the key material for user registration.
 ///
-/// Generates a random client salt, derives master/auth/enc keys,
-/// generates an X25519 keypair, and encrypts the private key.
+/// Writes exactly what vault-ui's `generateRegistrationKeys` writes, so
+/// every client can unlock the account (#339):
+///
+/// - a random master key, wrapped under `HKDF(Argon2id(password),
+///   "vault-enc")` with an empty AAD, because the user id doesn't exist
+///   until the server answers;
+/// - an X25519 private key under `HKDF(master_key, "vault-enc")` with AAD
+///   `privkey`;
+///
+/// both in the V1 concatenated framing. Clients re-wrap them under the
+/// user-bound AADs (`master:<id>`, `privkey:<id>`) after the first login.
 pub fn prepare_registration(password: &str) -> Result<RegistrationPayload, ClientError> {
     let mut client_salt = vec![0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut client_salt);
 
-    let master_key = crypto::derive_master_key(password.as_bytes(), &client_salt)?;
-    let auth_key = crypto::derive_subkey(&master_key, b"vault-auth")?;
+    let password_key = crypto::derive_master_key(password.as_bytes(), &client_salt)?;
+    let auth_key = crypto::derive_subkey(&password_key, b"vault-auth")?;
+    let key_wrapping_key = crypto::derive_subkey(&password_key, b"vault-enc")?;
+
+    let master_key = MasterKey::from_bytes(*random_key());
+    let encrypted_master_key =
+        crypto::encrypt_concat_v1(&key_wrapping_key, master_key.as_bytes(), b"")?;
+
     let enc_key = crypto::derive_subkey(&master_key, b"vault-enc")?;
-
     let (privkey, pubkey) = crypto::generate_x25519_keypair();
-    let enc_privkey = crypto::encrypt_item_v1(&enc_key, &*privkey, b"privkey")?;
-
-    let mut encrypted_private_key = Vec::with_capacity(NONCE_LEN + enc_privkey.ciphertext.len());
-    encrypted_private_key.extend_from_slice(&enc_privkey.nonce);
-    encrypted_private_key.extend_from_slice(&enc_privkey.ciphertext);
+    let encrypted_private_key = crypto::encrypt_concat_v1(&enc_key, &*privkey, b"privkey")?;
 
     Ok(RegistrationPayload {
         auth_key_hex: hex::encode(&*auth_key),
         public_key: pubkey,
         encrypted_private_key,
         client_salt,
+        encrypted_master_key,
         master_key,
     })
 }
@@ -611,22 +626,26 @@ pub fn prepare_will_payload(
 pub struct PasswordChangePayload {
     /// Hex-encoded new auth key.
     pub new_auth_key_hex: String,
-    /// Re-encrypted private key with new enc_key.
+    /// The private key, unchanged, re-wrapped under the master key's
+    /// `vault-enc` subkey with AAD `privkey:<user_id>`.
     pub new_encrypted_private_key: Vec<u8>,
     /// New random client salt (16 bytes).
     pub new_client_salt: Vec<u8>,
-    /// Re-encrypted master key with new enc_key (V1: 0x01 || nonce || ciphertext).
+    /// The master key, unchanged, wrapped under the new password with AAD
+    /// `master:<user_id>`.
     pub new_encrypted_master_key: Vec<u8>,
     /// Hex-encoded current auth key (for server verification).
     pub current_auth_key_hex: String,
-    /// The new master key derived from the new password.
+    /// The key derived from the new password (Argon2id output). Not the
+    /// account master key, which a password change doesn't touch.
     pub new_master_key: MasterKey,
 }
 
 /// Prepare key material for a password change.
 ///
-/// Re-derives all keys from the new password, re-encrypts the private key
-/// and master key. The caller must send the result to the server.
+/// The master key and private key stay the same; only the master key's
+/// wrap moves to the new password. Both are written as vault-ui's
+/// `changePassword` writes them (#339).
 pub fn prepare_password_change(
     current_password: &str,
     new_password: &str,
@@ -639,10 +658,15 @@ pub fn prepare_password_change(
     let current_password_key =
         crypto::derive_master_key(current_password.as_bytes(), current_client_salt)?;
     let current_auth_key = crypto::derive_subkey(&current_password_key, b"vault-auth")?;
-    let current_enc_key = crypto::derive_subkey(&current_password_key, b"vault-enc")?;
 
-    // Decrypt private key to re-encrypt with new key
-    let private_key = crypto::decrypt_private_key(&current_enc_key, encrypted_private_key)?;
+    // The private key lives under the master key, not the password.
+    let private_key = decrypt_private_key_from_master(master_key, encrypted_private_key, user_id)?;
+    let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
+    let new_encrypted_private_key = crypto::encrypt_concat_v1(
+        &enc_key,
+        &*private_key,
+        format!("privkey:{}", user_id).as_bytes(),
+    )?;
 
     // Generate new salt and derive new keys
     let mut new_client_salt = vec![0u8; 16];
@@ -650,22 +674,12 @@ pub fn prepare_password_change(
 
     let new_password_key = crypto::derive_master_key(new_password.as_bytes(), &new_client_salt)?;
     let new_auth_key = crypto::derive_subkey(&new_password_key, b"vault-auth")?;
-    let new_enc_key = crypto::derive_subkey(&new_password_key, b"vault-enc")?;
-
-    // Re-encrypt private key (V1 with AAD)
-    let enc_privkey = crypto::encrypt_item_v1(&new_enc_key, &*private_key, b"privkey")?;
-    let mut new_encrypted_private_key =
-        Vec::with_capacity(NONCE_LEN + enc_privkey.ciphertext.len());
-    new_encrypted_private_key.extend_from_slice(&enc_privkey.nonce);
-    new_encrypted_private_key.extend_from_slice(&enc_privkey.ciphertext);
-
-    // Re-encrypt master key (V1 format with AAD)
-    let mk_aad = format!("master:{}", user_id);
-    let enc_mk = crypto::encrypt_item_v1(&new_enc_key, master_key.as_bytes(), mk_aad.as_bytes())?;
-    let mut new_encrypted_master_key = Vec::with_capacity(1 + NONCE_LEN + enc_mk.ciphertext.len());
-    new_encrypted_master_key.push(CIPHERTEXT_V1);
-    new_encrypted_master_key.extend_from_slice(&enc_mk.nonce);
-    new_encrypted_master_key.extend_from_slice(&enc_mk.ciphertext);
+    let new_key_wrapping_key = crypto::derive_subkey(&new_password_key, b"vault-enc")?;
+    let new_encrypted_master_key = crypto::encrypt_concat_v1(
+        &new_key_wrapping_key,
+        master_key.as_bytes(),
+        format!("master:{}", user_id).as_bytes(),
+    )?;
 
     Ok(PasswordChangePayload {
         new_auth_key_hex: hex::encode(&*new_auth_key),
@@ -683,15 +697,40 @@ pub fn prepare_password_change(
 
 /// Decrypt a user's X25519 private key using their master key.
 /// Derives the enc_subkey internally.
+///
+/// Accepts every way a client has stored it, in order:
+///
+/// 1. V1 concatenated framing, AAD `privkey:<user_id>`: after the first
+///    login or a password change in vault-ui, and from vault-core's
+///    [`prepare_password_change`] on.
+/// 2. V1 concatenated framing, AAD `privkey`: registration in vault-ui and
+///    vault-mobile, and from vault-core's [`prepare_registration`] on.
+/// 3. `nonce(24) || 0x01 || ct`, AAD `privkey`: vault-cli registrations
+///    before #339.
+///
+/// Trying each in turn is safe: the AEAD authenticates, so a wrong guess
+/// fails rather than yielding a wrong key.
 pub fn decrypt_private_key_from_master(
     master_key: &MasterKey,
     encrypted_private_key: &[u8],
+    user_id: &str,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, ClientError> {
     let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
-    Ok(crypto::decrypt_private_key(
-        &enc_key,
-        encrypted_private_key,
-    )?)
+    let user_aad = format!("privkey:{}", user_id);
+    let plaintext = crypto::decrypt_concat_v1(&enc_key, encrypted_private_key, user_aad.as_bytes())
+        .or_else(|_| crypto::decrypt_concat_v1(&enc_key, encrypted_private_key, b"privkey"));
+    match plaintext {
+        Ok(p) if p.len() == KEY_LEN => {
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
+            key.copy_from_slice(&p);
+            Ok(key)
+        }
+        Ok(_) => Err(crypto::CryptoError::InvalidKeyLength.into()),
+        Err(_) => Ok(crypto::decrypt_private_key(
+            &enc_key,
+            encrypted_private_key,
+        )?),
+    }
 }
 
 /// Result of [`prepare_will_payload_mnemonic`].
@@ -1071,9 +1110,16 @@ mod tests {
         let login = prepare_login("super-secure-password-123", &reg.client_salt).unwrap();
         assert_eq!(login.auth_key_hex, reg.auth_key_hex);
 
-        // Verify the encrypted private key can be decrypted
-        let enc_key = crypto::derive_subkey(&login.master_key, b"vault-enc").unwrap();
-        let _privkey = crypto::decrypt_private_key(&enc_key, &reg.encrypted_private_key).unwrap();
+        // Login unwraps the registration master key (empty AAD) and then
+        // the private key, as vault-ui does.
+        let mk = crate::unlock::unwrap_master_key_from_encrypted(
+            &reg.encrypted_master_key,
+            &login.master_key,
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(mk.as_bytes(), reg.master_key.as_bytes());
+        decrypt_private_key_from_master(&mk, &reg.encrypted_private_key, "u1").unwrap();
     }
 
     #[test]
@@ -1167,8 +1213,64 @@ mod tests {
     fn decrypt_private_key_from_master_roundtrip() {
         let reg = prepare_registration("test-password-123").unwrap();
         let privkey =
-            decrypt_private_key_from_master(&reg.master_key, &reg.encrypted_private_key).unwrap();
+            decrypt_private_key_from_master(&reg.master_key, &reg.encrypted_private_key, "u1")
+                .unwrap();
         assert_eq!(privkey.len(), 32);
+    }
+
+    /// The private key in each format a client has stored it (#339).
+    #[test]
+    fn decrypt_private_key_from_master_accepts_every_client_format() {
+        let mk = test_master_key();
+        let enc = crypto::derive_subkey(&mk, b"vault-enc").unwrap();
+        let (sk, _) = crypto::generate_x25519_keypair();
+
+        let upgraded = crypto::encrypt_concat_v1(&enc, &*sk, b"privkey:u1").unwrap();
+        let registered = crypto::encrypt_concat_v1(&enc, &*sk, b"privkey").unwrap();
+        let old_cli = {
+            let e = crypto::encrypt_item_v1(&enc, &*sk, b"privkey").unwrap();
+            let mut b = e.nonce.to_vec();
+            b.extend_from_slice(&e.ciphertext);
+            b
+        };
+        for blob in [&upgraded, &registered, &old_cli] {
+            let got = decrypt_private_key_from_master(&mk, blob, "u1").unwrap();
+            assert_eq!(&*got, &*sk);
+        }
+        // Bound to another user: no fallback opens it.
+        let other = crypto::encrypt_concat_v1(&enc, &*sk, b"privkey:u2").unwrap();
+        assert!(decrypt_private_key_from_master(&mk, &other, "u1").is_err());
+    }
+
+    /// A vault-ui account changes its password through vault-core and
+    /// still unlocks: the master key and private key don't change (#339).
+    #[test]
+    fn password_change_keeps_master_and_private_key() {
+        let reg = prepare_registration("old-password-12345").unwrap();
+        let change = prepare_password_change(
+            "old-password-12345",
+            "new-password-67890",
+            &reg.client_salt,
+            &reg.encrypted_private_key,
+            &reg.master_key,
+            "u1",
+        )
+        .unwrap();
+        let login = prepare_login("new-password-67890", &change.new_client_salt).unwrap();
+        assert_eq!(login.auth_key_hex, change.new_auth_key_hex);
+        let mk = crate::unlock::unwrap_master_key_from_encrypted(
+            &change.new_encrypted_master_key,
+            &login.master_key,
+            "u1",
+        )
+        .unwrap();
+        assert_eq!(mk.as_bytes(), reg.master_key.as_bytes());
+        let before =
+            decrypt_private_key_from_master(&reg.master_key, &reg.encrypted_private_key, "u1")
+                .unwrap();
+        let after =
+            decrypt_private_key_from_master(&mk, &change.new_encrypted_private_key, "u1").unwrap();
+        assert_eq!(&*before, &*after);
     }
 
     #[test]

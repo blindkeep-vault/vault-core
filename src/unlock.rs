@@ -44,7 +44,8 @@ pub fn parse_api_key(raw_key: &str) -> Result<(String, Zeroizing<[u8; 32]>), Api
 ///
 /// Handles:
 /// - Empty `encrypted_master_key`: legacy account, returns `password_key` as master key.
-/// - V1 format: `0x01 + nonce(24) + ciphertext` with AAD `"master:{user_id}"`.
+/// - V1 format: `0x01 + nonce(24) + ciphertext` with AAD `"master:{user_id}"`,
+///   or the empty AAD registration uses.
 /// - V0 format: `nonce(24) + ciphertext` (no AAD).
 /// - V0/V1 ambiguity: if first byte is `0x01`, tries V1 first, falls back to V0.
 pub fn unwrap_master_key_from_encrypted(
@@ -83,16 +84,23 @@ pub fn unwrap_master_key_from_encrypted_versioned(
         return Err(CryptoError::DecryptionFailed);
     }
 
+    // V1 is tried with `master:<user_id>` first, then with the empty AAD
+    // registration writes (the user id doesn't exist yet at that point),
+    // as vault-ui's unlock does. Without the fallback, an account that
+    // hadn't yet logged in through vault-ui couldn't unlock elsewhere (#339).
     let try_v1 = || -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         if encrypted_master_key[0] != 0x01 || encrypted_master_key.len() <= 25 {
             return Err(CryptoError::DecryptionFailed);
         }
-        decrypt_item_auto(
-            &kwk,
-            &encrypted_master_key[25..],
-            &encrypted_master_key[1..25],
-            aad.as_bytes(),
-        )
+        let open = |aad: &[u8]| {
+            decrypt_item_auto(
+                &kwk,
+                &encrypted_master_key[25..],
+                &encrypted_master_key[1..25],
+                aad,
+            )
+        };
+        open(aad.as_bytes()).or_else(|_| open(b""))
     };
     let try_v0 = || {
         decrypt_item(
@@ -224,6 +232,26 @@ mod tests {
         blob.extend_from_slice(&p.nonce);
         blob.extend_from_slice(&p.ciphertext);
         blob
+    }
+
+    #[test]
+    fn unwrap_master_key_accepts_registration_empty_aad() {
+        let pk = MasterKey::from_bytes([3u8; 32]);
+        let kwk = derive_subkey(&pk, b"vault-enc").unwrap();
+        let mk = [9u8; 32];
+        let reg = crate::crypto::encrypt_concat_v1(&kwk, &mk, b"").unwrap();
+        let got = unwrap_master_key_from_encrypted(&reg, &pk, "u1").unwrap();
+        assert_eq!(got.as_bytes(), &mk);
+        let got = unwrap_master_key_from_encrypted_versioned(&reg, &pk, "u1", Some(1)).unwrap();
+        assert_eq!(got.as_bytes(), &mk);
+    }
+
+    #[test]
+    fn unwrap_master_key_rejects_another_users_aad() {
+        let pk = MasterKey::from_bytes([3u8; 32]);
+        let kwk = derive_subkey(&pk, b"vault-enc").unwrap();
+        let blob = crate::crypto::encrypt_concat_v1(&kwk, &[9u8; 32], b"master:u2").unwrap();
+        assert!(unwrap_master_key_from_encrypted(&blob, &pk, "u1").is_err());
     }
 
     #[test]
