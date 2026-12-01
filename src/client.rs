@@ -266,11 +266,8 @@ pub fn decrypt_owned_item(
     let item_key = unwrap_item_key(&enc_key, wrapped_key, nonce, &w_aad)?;
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, user_id)?;
-    // Legacy V0 owned items were stored as raw JSON without the 4-byte
-    // length prefix; fall through to raw bytes on unpad failure to keep
-    // them readable. New V1 items always pad; tampered V1 prefix → JSON
-    // parse error returned to caller (#129 L-1, residual).
-    let unpadded = crate::padding::unpad(&decrypted).unwrap_or(&decrypted[..]);
+    // Items written before their client padded stay readable (#267).
+    let unpadded = crate::padding::unpad_or_raw(&decrypted);
     let blob: SecretBlob = serde_json::from_slice(unpadded)?;
     Ok(blob)
 }
@@ -949,12 +946,8 @@ pub fn decrypt_link_grant(
     item_key.copy_from_slice(&item_key_plain);
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, grantor_id)?;
-    // Lenient unpad: legacy V0 link-grant payloads were stored without the
-    // 4-byte length prefix (raw plaintext as the JSON or text body). Falling
-    // back to the raw bytes preserves decryption of those archived grants.
-    // New V1 grants always pad, so a tampered V1 prefix would slip through
-    // here as raw garbage — accepted residual risk; tracked by #129 L-1.
-    let unpadded = crate::padding::unpad(&decrypted).unwrap_or(&decrypted[..]);
+    // Items written before their client padded stay readable (#267).
+    let unpadded = crate::padding::unpad_or_raw(&decrypted);
 
     match serde_json::from_slice::<SecretBlob>(unpadded) {
         Ok(blob) => Ok(blob),

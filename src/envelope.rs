@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crypto::{decrypt_item, decrypt_item_auto, CryptoError};
-use crate::padding::unpad;
 
 /// Key-wrapping algorithm of one recipient entry in an envelope (#297).
 ///
@@ -157,11 +156,8 @@ pub fn decrypt_inline_envelope(
 
     let blob_data = STANDARD.decode(enc_blob_b64).ok()?;
     let decrypted = decrypt_blob_bytes(&blob_data, item_key, user_id).ok()?;
-    // Legacy V0 envelopes were stored as raw JSON without the 4-byte length
-    // prefix; fall through to the raw bytes on unpad failure so they still
-    // parse. New V1 envelopes always pad; tampered V1 prefix → JSON parse
-    // fails → returns None (#129 L-1, residual).
-    let envelope_bytes = unpad(&decrypted).unwrap_or(&decrypted[..]);
+    // Envelopes written before their client padded stay readable (#267).
+    let envelope_bytes = crate::padding::unpad_or_raw(&decrypted);
     let blob: SecretBlob = serde_json::from_slice(envelope_bytes).ok()?;
     if blob.is_secret() || blob.is_file() {
         Some(blob)
