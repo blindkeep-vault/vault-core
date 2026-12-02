@@ -6,6 +6,13 @@ ignore = [
     # KMS. Tests decrypt locally with fixture keys, which the advisory's own
     # workaround ("local use") covers. No patched 0.9 release exists. #297
     { id = "RUSTSEC-2023-0071", reason = "rsa used for OAEP encryption only; decryption happens in the recipient's KMS (#297)" },
+    # `curve25519-dalek` 4.1.3: miscompiled AVX-512 backend. On 4.0-4.1.3
+    # that backend is only built on nightly Rust; CI and every release build
+    # use stable. No patched 4.x release exists.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only on 4.1.x; we build on stable" },
+    # `chrono` is unmaintained, with no replacement release. #376 tracks the
+    # move to `time` or `jiff`.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration tracked in #376" },
 ]
 
 [licenses]
