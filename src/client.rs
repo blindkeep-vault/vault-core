@@ -158,7 +158,10 @@ fn wrap_aad(user_id: &str) -> Vec<u8> {
     }
 }
 
-fn group_aad(user_id: &str) -> Vec<u8> {
+/// AAD vault-cli wrote group names under before #362. Every client now
+/// writes groups under `item:` like any other item; readers still accept
+/// this one for the groups the CLI already stored.
+fn legacy_group_aad(user_id: &str) -> Vec<u8> {
     format!("group:{}", user_id).into_bytes()
 }
 
@@ -526,10 +529,11 @@ pub fn encrypt_group(
     user_id: &str,
     name: &str,
 ) -> Result<(String, Vec<u8>, [u8; NONCE_LEN]), ClientError> {
-    // Padded like every other item writer (#267).
+    // Padded like every other item writer (#267), and under the item AAD
+    // that vault-ui, Python and mobile use for groups (#362).
     let blob_json =
         crate::padding::pad_plaintext(serde_json::json!({ "name": name }).to_string().as_bytes());
-    let g_aad = group_aad(user_id);
+    let g_aad = item_aad(user_id);
     let w_aad = wrap_aad(user_id);
 
     let group_key = random_key();
@@ -562,11 +566,16 @@ pub fn decrypt_group_name(
         return Err(ClientError::Crypto(CryptoError::DecryptionFailed));
     }
 
-    let g_aad = group_aad(user_id);
     let plaintext = if blob_data[0] == CIPHERTEXT_V1 && blob_data.len() > 25 {
         let nonce = &blob_data[1..25];
         let ciphertext = &blob_data[25..];
-        crypto::decrypt_item_auto(&group_key, ciphertext, nonce, &g_aad)?
+        // Groups are written under `item:`; vault-cli wrote `group:`
+        // before #362.
+        crypto::decrypt_item_auto(&group_key, ciphertext, nonce, &item_aad(user_id)).or_else(
+            |_| {
+                crypto::decrypt_item_auto(&group_key, ciphertext, nonce, &legacy_group_aad(user_id))
+            },
+        )?
     } else if blob_data.len() > NONCE_LEN {
         crypto::decrypt_item(&group_key, &blob_data[NONCE_LEN..], &blob_data[..NONCE_LEN])?
     } else {
@@ -1206,11 +1215,57 @@ mod tests {
         let mk = test_master_key();
         let user_id = "pad-user";
         let (b64, wrapped, nonce) = encrypt_group(&mk, user_id, "Team").unwrap();
-        let raw = raw_plaintext(&mk, user_id, &wrapped, &nonce, &b64, &group_aad(user_id));
+        let raw = raw_plaintext(&mk, user_id, &wrapped, &nonce, &b64, &item_aad(user_id));
         assert_eq!(
             crate::padding::unpad_exact(&raw).unwrap(),
             br#"{"name":"Team"}"#
         );
+    }
+
+    /// Encrypt a padded group name under `aad`, as a client other than
+    /// vault-core's `encrypt_group` would.
+    fn group_written_under(
+        mk: &MasterKey,
+        user_id: &str,
+        name: &str,
+        aad: &[u8],
+    ) -> (String, Vec<u8>, [u8; NONCE_LEN]) {
+        let enc_key = crypto::derive_subkey(mk, b"vault-enc").unwrap();
+        let group_key = random_key();
+        let plain = crate::padding::pad_plaintext(
+            serde_json::json!({ "name": name }).to_string().as_bytes(),
+        );
+        let blob = encrypt_blob_v1(&group_key, &plain, aad).unwrap();
+        let wrapped = crypto::encrypt_item_v1(&enc_key, &*group_key, &wrap_aad(user_id)).unwrap();
+        (STANDARD.encode(blob), wrapped.ciphertext, wrapped.nonce)
+    }
+
+    // #362: vault-ui, Python and mobile write groups under `item:`.
+    #[test]
+    fn decrypt_group_name_reads_a_group_written_under_the_item_aad() {
+        let mk = test_master_key();
+        let user_id = "ui-group";
+        let (b64, wrapped, nonce) = group_written_under(&mk, user_id, "Web", &item_aad(user_id));
+        let name = decrypt_group_name(&mk, user_id, &wrapped, &nonce, &b64).unwrap();
+        assert_eq!(name, "Web");
+    }
+
+    // #362: vault-cli wrote groups under `group:` before the fix.
+    #[test]
+    fn decrypt_group_name_reads_a_group_the_cli_wrote_under_the_group_aad() {
+        let mk = test_master_key();
+        let user_id = "cli-group";
+        let (b64, wrapped, nonce) =
+            group_written_under(&mk, user_id, "Cli", &legacy_group_aad(user_id));
+        let name = decrypt_group_name(&mk, user_id, &wrapped, &nonce, &b64).unwrap();
+        assert_eq!(name, "Cli");
+    }
+
+    #[test]
+    fn decrypt_group_name_rejects_another_users_aad() {
+        let mk = test_master_key();
+        let (b64, wrapped, nonce) = group_written_under(&mk, "me", "X", &item_aad("someone-else"));
+        assert!(decrypt_group_name(&mk, "me", &wrapped, &nonce, &b64).is_err());
     }
 
     // Prod held no unpadded group when readers went strict (#267 phase 5).
@@ -1220,7 +1275,7 @@ mod tests {
         let user_id = "legacy-group";
         let enc_key = crypto::derive_subkey(&mk, b"vault-enc").unwrap();
         let group_key = random_key();
-        let blob = encrypt_blob_v1(&group_key, br#"{"name":"Old"}"#, &group_aad(user_id)).unwrap();
+        let blob = encrypt_blob_v1(&group_key, br#"{"name":"Old"}"#, &item_aad(user_id)).unwrap();
         let wrapped = crypto::encrypt_item_v1(&enc_key, &*group_key, &wrap_aad(user_id)).unwrap();
         let res = decrypt_group_name(
             &mk,
