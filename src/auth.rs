@@ -231,7 +231,8 @@ pub fn encode_jwt_api_key(
 /// Same as [`encode_jwt_api_key`] but lets the caller pin per-log read and
 /// write whitelists into the JWT. Either field set to `None` keeps the
 /// legacy "no constraint" behavior (back-compat for keys without the new
-/// scope); `Some(vec)` produces a scoped JWT.
+/// scope); `Some(vec)` produces a scoped JWT. The token is personal: it
+/// carries no org.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_jwt_api_key_full(
     user_id: Uuid,
@@ -240,6 +241,37 @@ pub fn encode_jwt_api_key_full(
     read_only: bool,
     event_log_read: Option<Vec<Uuid>>,
     event_log_write: Option<Vec<Uuid>>,
+    secret: &str,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    encode_jwt_api_key_with_org(
+        user_id,
+        email,
+        api_key_id,
+        read_only,
+        event_log_read,
+        event_log_write,
+        None,
+        None,
+        secret,
+    )
+}
+
+/// [`encode_jwt_api_key_full`] for an org-scoped key (#87 task 6.3). API
+/// keys are single-org (design D2): the org is fixed when the key is
+/// created, and the token carries it as `active_org_id`. `org_role` must be
+/// the key creator's live role in that org, as for
+/// [`encode_jwt_with_org`]: the middleware re-checks it on every request,
+/// so the key stops working once its creator leaves the org.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_jwt_api_key_with_org(
+    user_id: Uuid,
+    email: &str,
+    api_key_id: Uuid,
+    read_only: bool,
+    event_log_read: Option<Vec<Uuid>>,
+    event_log_write: Option<Vec<Uuid>>,
+    active_org_id: Option<Uuid>,
+    org_role: Option<String>,
     secret: &str,
 ) -> Result<String, jsonwebtoken::errors::Error> {
     let now = time::OffsetDateTime::now_utc();
@@ -261,12 +293,8 @@ pub fn encode_jwt_api_key_full(
         session_kind: SessionKind::Full,
         event_log_read,
         event_log_write,
-        // API keys are strictly single-org per design D2 — the org
-        // context is baked at key-issue time, not per-request. Phase 6
-        // task 6.3 wires this when `api_keys.org_id` becomes load-bearing;
-        // for now every API key continues to operate as personal.
-        active_org_id: None,
-        org_role: None,
+        active_org_id,
+        org_role,
     };
 
     encode(
@@ -534,6 +562,31 @@ mod tests {
         assert_eq!(claims.read_only, Some(true));
         assert!(claims.email_verified);
         assert!(!claims.needs_password_setup);
+        assert_eq!(claims.active_org_id, None);
+        assert_eq!(claims.org_role, None);
+    }
+
+    #[test]
+    fn org_scoped_api_key_jwt_carries_its_org() {
+        let ak_id = Uuid::parse_str("660e8400-e29b-41d4-a716-446655440000").unwrap();
+        let org_id = Uuid::parse_str("770e8400-e29b-41d4-a716-446655440000").unwrap();
+        let token = encode_jwt_api_key_with_org(
+            test_user_id(),
+            "user@example.com",
+            ak_id,
+            false,
+            None,
+            None,
+            Some(org_id),
+            Some("member".into()),
+            TEST_SECRET,
+        )
+        .unwrap();
+        let claims = decode_jwt_allow_expired(&token, TEST_SECRET).unwrap();
+
+        assert_eq!(claims.api_key_id, Some(ak_id));
+        assert_eq!(claims.active_org_id, Some(org_id));
+        assert_eq!(claims.org_role.as_deref(), Some("member"));
     }
 
     #[test]
