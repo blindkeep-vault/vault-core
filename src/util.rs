@@ -30,17 +30,17 @@ pub fn json_to_array32(val: &serde_json::Value) -> Option<[u8; 32]> {
 /// Parse a human-readable duration string (e.g. `"24h"`, `"7d"`, `"1y"`).
 ///
 /// Supported suffixes: `h` (hours), `d` (days), `y` (years, as 365 days).
-pub fn parse_duration(s: &str) -> Result<chrono::Duration, String> {
+pub fn parse_duration(s: &str) -> Result<time::Duration, String> {
     let s = s.trim();
     if let Some(hours) = s.strip_suffix('h') {
         let n: i64 = hours.parse().map_err(|_| "invalid number of hours")?;
-        Ok(chrono::Duration::hours(n))
+        Ok(time::Duration::hours(n))
     } else if let Some(days) = s.strip_suffix('d') {
         let n: i64 = days.parse().map_err(|_| "invalid number of days")?;
-        Ok(chrono::Duration::days(n))
+        Ok(time::Duration::days(n))
     } else if let Some(years) = s.strip_suffix('y') {
         let n: i64 = years.parse().map_err(|_| "invalid number of years")?;
-        Ok(chrono::Duration::days(n * 365))
+        Ok(time::Duration::days(n * 365))
     } else {
         Err(format!(
             "invalid expiry format '{}' (use e.g. '24h', '7d', or '1y')",
@@ -119,24 +119,24 @@ mod tests {
 
     #[test]
     fn parse_hours() {
-        assert_eq!(parse_duration("24h").unwrap(), chrono::Duration::hours(24));
+        assert_eq!(parse_duration("24h").unwrap(), time::Duration::hours(24));
     }
 
     #[test]
     fn parse_days() {
-        assert_eq!(parse_duration("7d").unwrap(), chrono::Duration::days(7));
+        assert_eq!(parse_duration("7d").unwrap(), time::Duration::days(7));
     }
 
     #[test]
     fn parse_years() {
-        assert_eq!(parse_duration("1y").unwrap(), chrono::Duration::days(365));
+        assert_eq!(parse_duration("1y").unwrap(), time::Duration::days(365));
     }
 
     #[test]
     fn parse_duration_with_whitespace() {
         assert_eq!(
             parse_duration("  12h  ").unwrap(),
-            chrono::Duration::hours(12)
+            time::Duration::hours(12)
         );
     }
 

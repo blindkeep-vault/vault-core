@@ -1,8 +1,8 @@
 //! Shared request/response DTOs for the vault API.
 //! Used by both vault-api (Postgres) and vault-cli serve (SQLite).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::types::{Classification, OrgRole};
@@ -183,7 +183,8 @@ pub struct CreateApiKeyRequest {
     pub public_key: Option<Vec<u8>>,
     #[serde(default)]
     pub scopes: Option<serde_json::Value>,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub expires_at: Option<OffsetDateTime>,
     /// Cascade-revocation tag (issue #7). Not to be confused with the
     /// `scopes` JSONB above, which holds unrelated RBAC-style permissions
     /// (`{"read_only": true}`, …). See [`crate::types::validate_scope_tag`].
@@ -313,8 +314,8 @@ pub struct RecordDecisionRequest {
     pub supersedes: Option<Uuid>,
     /// Caller-supplied decision time, used for backfilling historical
     /// approvals. Defaults to record time on the server.
-    #[serde(default)]
-    pub decided_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub decided_at: Option<OffsetDateTime>,
     /// Per-item handling tag, same as `CreateItemRequest.classification`.
     #[serde(default)]
     pub classification: crate::types::Classification,

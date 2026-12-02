@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8,8 +8,10 @@ pub struct User {
     pub email: String,
     pub public_key: Vec<u8>,
     pub email_verified: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp::serde")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -125,8 +127,10 @@ pub struct Item {
     /// items carry `None` and are not eligible for scope-wide tombstoning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_tag: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp::serde")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,8 +149,10 @@ pub struct Group {
     pub encrypted_blob: String,
     pub wrapped_key: Vec<u8>,
     pub nonce: Vec<u8>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp::serde")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,9 +178,12 @@ pub struct Grant {
     /// Opaque cascade-revocation tag (issue #7). See [`Item::scope_tag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_tag: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub claimed_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub claimed_at: Option<OffsetDateTime>,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 /// Notarized approval-decision (issue #5). Each row pairs 1:1 with an
@@ -196,9 +205,11 @@ pub struct Decision {
     pub action: String,
     pub target: String,
     pub supersedes: Option<Uuid>,
-    pub decided_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub decided_at: OffsetDateTime,
     pub notarization_id: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,7 +221,8 @@ pub struct AuditEntry {
     pub resource_id: Uuid,
     pub details: serde_json::Value,
     pub ip_address: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Organization role within an `org_members` row.
@@ -288,9 +300,12 @@ pub struct Organization {
     pub name: String,
     pub billing_email: String,
     pub stripe_customer_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp::serde")]
+    pub updated_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub closed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,7 +313,8 @@ pub struct OrgMember {
     pub org_id: Uuid,
     pub user_id: Uuid,
     pub role: OrgRole,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub joined_at: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -318,10 +334,14 @@ pub struct OrgInvitation {
     /// API surface should expose either form.
     #[serde(skip)]
     pub token_hash: String,
-    pub expires_at: DateTime<Utc>,
-    pub accepted_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub expires_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub accepted_at: Option<OffsetDateTime>,
+    #[serde(default, with = "crate::timestamp::serde_opt")]
+    pub revoked_at: Option<OffsetDateTime>,
+    #[serde(with = "crate::timestamp::serde")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
@@ -495,8 +515,8 @@ mod tests {
             email: "test@example.com".to_string(),
             public_key: vec![1, 2, 3],
             email_verified: true,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&user).unwrap();
         let parsed: User = serde_json::from_str(&json).unwrap();
@@ -516,7 +536,7 @@ mod tests {
             resource_id: Uuid::new_v4(),
             details: serde_json::json!({"key": "value"}),
             ip_address: Some("127.0.0.1".to_string()),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&entry).unwrap();
         let parsed: AuditEntry = serde_json::from_str(&json).unwrap();
@@ -538,8 +558,8 @@ mod tests {
             metadata: serde_json::json!({}),
             storage_backend: "managed".to_string(),
             scope_tag: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains("\"classification\":\"confidential\""));
@@ -564,8 +584,8 @@ mod tests {
             metadata: serde_json::json!({}),
             storage_backend: "managed".to_string(),
             scope_tag: Some("acme/prod".to_string()),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains("\"scope_tag\":\"acme/prod\""));
@@ -587,8 +607,8 @@ mod tests {
             "item_type": "password",
             "metadata": {},
             "storage_backend": "managed",
-            "created_at": Utc::now(),
-            "updated_at": Utc::now(),
+            "created_at": "2024-01-02T03:04:05.123456Z",
+            "updated_at": "2024-01-02T03:04:05Z",
         });
         let parsed: Item = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.classification, Classification::Standard);
@@ -649,8 +669,8 @@ mod tests {
             encrypted_blob: "encrypted".to_string(),
             wrapped_key: vec![4, 5, 6],
             nonce: vec![7, 8, 9],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&group).unwrap();
         let parsed: Group = serde_json::from_str(&json).unwrap();
@@ -742,8 +762,8 @@ mod tests {
             name: "Acme Inc.".to_string(),
             billing_email: "billing@acme.example".to_string(),
             stripe_customer_id: Some("cus_test123".to_string()),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             closed_at: None,
         };
         let json = serde_json::to_string(&org).unwrap();
@@ -757,7 +777,7 @@ mod tests {
             org_id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
             role: OrgRole::Owner,
-            joined_at: Utc::now(),
+            joined_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&member).unwrap();
         let parsed: OrgMember = serde_json::from_str(&json).unwrap();
@@ -772,10 +792,10 @@ mod tests {
             invited_email: "alice@example.com".to_string(),
             role: OrgRole::Member,
             token_hash: "deadbeef".to_string(),
-            expires_at: Utc::now(),
+            expires_at: OffsetDateTime::now_utc(),
             accepted_at: None,
             revoked_at: None,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
         let json = serde_json::to_string(&invite).unwrap();
 

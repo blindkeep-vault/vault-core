@@ -323,7 +323,13 @@ pub fn check_policy_impl(
     operation: &str,
 ) -> Result<bool, String> {
     let policy: crate::Policy = serde_json::from_str(policy_json).map_err(|e| e.to_string())?;
-    Ok(policy.is_access_allowed(chrono::Utc::now(), view_count, None, operation, None))
+    Ok(policy.is_access_allowed(
+        time::OffsetDateTime::now_utc(),
+        view_count,
+        None,
+        operation,
+        None,
+    ))
 }
 
 // ---------------------------------------------------------------------------

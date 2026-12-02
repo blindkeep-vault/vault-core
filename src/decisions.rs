@@ -47,7 +47,7 @@ pub fn canonical_decision_hash(d: &Decision) -> [u8; 32] {
             h.update([0u8]);
         }
     }
-    h.update(d.decided_at.timestamp_millis().to_be_bytes());
+    h.update(crate::timestamp::millis(d.decided_at).to_be_bytes());
     h.finalize().into()
 }
 
@@ -134,7 +134,6 @@ fn write_lp_string(h: &mut Sha256, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use uuid::Uuid;
 
     fn fixed_decision(id: u128, approver: &str, action: &str, target: &str) -> Decision {
@@ -145,9 +144,9 @@ mod tests {
             action: action.to_string(),
             target: target.to_string(),
             supersedes: None,
-            decided_at: chrono::Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+            decided_at: crate::timestamp::from_millis(1_700_000_000_000).unwrap(),
             notarization_id: None,
-            created_at: chrono::Utc.timestamp_millis_opt(1_700_000_000_000).unwrap(),
+            created_at: crate::timestamp::from_millis(1_700_000_000_000).unwrap(),
         }
     }
 
@@ -179,7 +178,7 @@ mod tests {
         assert_ne!(canonical_decision_hash(&d), h0, "supersedes");
 
         let mut d = base.clone();
-        d.decided_at = chrono::Utc.timestamp_millis_opt(1_700_000_001_000).unwrap();
+        d.decided_at = crate::timestamp::from_millis(1_700_000_001_000).unwrap();
         assert_ne!(canonical_decision_hash(&d), h0, "decided_at");
     }
 

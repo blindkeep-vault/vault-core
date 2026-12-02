@@ -28,7 +28,8 @@ rand = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 thiserror = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
+# Without its `serde` feature: see src/timestamp.rs.
+time = { version = "0.3", features = ["formatting", "parsing"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 # RSA-OAEP recipient (#297). Encryption only; see src/rsa_oaep.rs and the
 # RUSTSEC-2023-0071 entry in deny.toml.

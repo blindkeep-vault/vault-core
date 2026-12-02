@@ -22,6 +22,7 @@ pub mod requests;
 #[cfg(feature = "rsa-oaep")]
 pub mod rsa_oaep;
 pub mod storage;
+pub mod timestamp;
 pub mod types;
 pub mod unlock;
 pub mod util;

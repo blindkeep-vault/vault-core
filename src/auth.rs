@@ -91,12 +91,12 @@ pub fn encode_jwt_full(
     needs_password_setup: bool,
     secret: &str,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let exp = now
-        .checked_add_signed(chrono::Duration::hours(24))
+        .checked_add(time::Duration::hours(24))
         .expect("valid timestamp")
-        .timestamp() as usize;
-    let iat = now.timestamp() as usize;
+        .unix_timestamp() as usize;
+    let iat = now.unix_timestamp() as usize;
 
     let claims = Claims {
         sub: user_id,
@@ -133,12 +133,12 @@ pub fn encode_jwt_limited(
     needs_password_setup: bool,
     secret: &str,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let exp = now
-        .checked_add_signed(chrono::Duration::hours(24))
+        .checked_add(time::Duration::hours(24))
         .expect("valid timestamp")
-        .timestamp() as usize;
-    let iat = now.timestamp() as usize;
+        .unix_timestamp() as usize;
+    let iat = now.unix_timestamp() as usize;
 
     let claims = Claims {
         sub: user_id,
@@ -188,12 +188,12 @@ pub fn encode_jwt_with_org(
     org_role: Option<String>,
     secret: &str,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let exp = now
-        .checked_add_signed(chrono::Duration::hours(24))
+        .checked_add(time::Duration::hours(24))
         .expect("valid timestamp")
-        .timestamp() as usize;
-    let iat = now.timestamp() as usize;
+        .unix_timestamp() as usize;
+    let iat = now.unix_timestamp() as usize;
 
     let claims = Claims {
         sub: user_id,
@@ -242,12 +242,12 @@ pub fn encode_jwt_api_key_full(
     event_log_write: Option<Vec<Uuid>>,
     secret: &str,
 ) -> Result<String, jsonwebtoken::errors::Error> {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     let exp = now
-        .checked_add_signed(chrono::Duration::hours(24))
+        .checked_add(time::Duration::hours(24))
         .expect("valid timestamp")
-        .timestamp() as usize;
-    let iat = now.timestamp() as usize;
+        .unix_timestamp() as usize;
+    let iat = now.unix_timestamp() as usize;
 
     let claims = Claims {
         sub: user_id,
@@ -418,7 +418,7 @@ mod tests {
         let token = encode_jwt(test_user_id(), "user@example.com", true, TEST_SECRET).unwrap();
         let claims = decode_jwt_allow_expired(&token, TEST_SECRET).unwrap();
 
-        let now = chrono::Utc::now().timestamp() as usize;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() as usize;
         assert!(claims.exp > now);
         assert!(claims.exp <= now + 86401);
         assert!(claims.exp >= now + 86399 - 2);
@@ -469,7 +469,7 @@ mod tests {
             "sub": test_user_id().to_string(),
             "email": "user@example.com",
             "email_verified": true,
-            "exp": (chrono::Utc::now().timestamp() as usize) + 3600,
+            "exp": (time::OffsetDateTime::now_utc().unix_timestamp() as usize) + 3600,
         });
         let claims: Claims = serde_json::from_value(payload).unwrap();
         assert_eq!(claims.session_kind, SessionKind::Full);
@@ -587,7 +587,7 @@ mod tests {
             "sub": test_user_id().to_string(),
             "email": "user@example.com",
             "email_verified": true,
-            "exp": (chrono::Utc::now().timestamp() as usize) + 3600,
+            "exp": (time::OffsetDateTime::now_utc().unix_timestamp() as usize) + 3600,
         });
         let claims: Claims = serde_json::from_value(payload).unwrap();
         assert!(claims.active_org_id.is_none());
@@ -667,7 +667,7 @@ mod tests {
             "sub": test_user_id().to_string(),
             "email": "user@example.com",
             "email_verified": true,
-            "exp": (chrono::Utc::now().timestamp() as usize) + 3600,
+            "exp": (time::OffsetDateTime::now_utc().unix_timestamp() as usize) + 3600,
             "active_org_id": org_id.to_string(),
             "org_role": "billing_admin",
         });

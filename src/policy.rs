@@ -1,12 +1,16 @@
 use std::net::IpAddr;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::timestamp::serde_opt"
+    )]
+    pub expires_at: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,9 +66,9 @@ impl Policy {
     /// count limits. These conditions cannot be reversed by a different request.
     pub fn is_expired(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         view_count: i32,
-        first_accessed_at: Option<DateTime<Utc>>,
+        first_accessed_at: Option<OffsetDateTime>,
     ) -> bool {
         if let Some(expires_at) = self.expires_at {
             if now >= expires_at {
@@ -73,7 +77,7 @@ impl Policy {
         }
 
         if let (Some(ttl), Some(first)) = (self.ttl_seconds, first_accessed_at) {
-            let deadline = first + chrono::Duration::seconds(ttl);
+            let deadline = first + time::Duration::seconds(ttl);
             if now >= deadline {
                 return true;
             }
@@ -92,9 +96,9 @@ impl Policy {
     /// view count, the time of first access, and the requested operation.
     pub fn is_access_allowed(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
         view_count: i32,
-        first_accessed_at: Option<DateTime<Utc>>,
+        first_accessed_at: Option<OffsetDateTime>,
         operation: &str,
         client_ip: Option<&str>,
     ) -> bool {
@@ -337,7 +341,7 @@ pub mod classification {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use time::Duration;
 
     #[test]
     fn test_unlimited_policy_allows_access() {
@@ -351,14 +355,14 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", None));
-        assert!(policy.is_access_allowed(Utc::now(), 100, None, "download", None));
+        assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
+        assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 100, None, "download", None));
     }
 
     #[test]
     fn test_expired_policy_denies() {
         let policy = Policy {
-            expires_at: Some(Utc::now() - Duration::hours(1)),
+            expires_at: Some(OffsetDateTime::now_utc() - Duration::hours(1)),
             ttl_seconds: None,
             max_views: None,
             allowed_ops: vec!["view".into()],
@@ -367,7 +371,7 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", None));
+        assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
     }
 
     #[test]
@@ -382,8 +386,8 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 2, None, "view", None));
-        assert!(!policy.is_access_allowed(Utc::now(), 3, None, "view", None));
+        assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 2, None, "view", None));
+        assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 3, None, "view", None));
     }
 
     #[test]
@@ -398,12 +402,12 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "download", None));
+        assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "download", None));
     }
 
     #[test]
     fn test_ttl_from_first_access() {
-        let first = Utc::now() - Duration::seconds(3600);
+        let first = OffsetDateTime::now_utc() - Duration::seconds(3600);
         let policy = Policy {
             expires_at: None,
             ttl_seconds: Some(1800), // 30 minutes
@@ -415,7 +419,7 @@ mod tests {
             notarize_on_use: false,
         };
         // 1 hour since first access, TTL is 30 min → denied
-        assert!(!policy.is_access_allowed(Utc::now(), 0, Some(first), "view", None));
+        assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, Some(first), "view", None));
     }
 
     #[test]
@@ -430,8 +434,20 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.0.0.1")));
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("192.168.1.100")));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.0.0.1")
+        ));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("192.168.1.100")
+        ));
     }
 
     #[test]
@@ -446,7 +462,13 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.0.0.2")));
+        assert!(!policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.0.0.2")
+        ));
     }
 
     #[test]
@@ -461,7 +483,7 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", None));
+        assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
     }
 
     #[test]
@@ -476,8 +498,14 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("1.2.3.4")));
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", None));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("1.2.3.4")
+        ));
+        assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
     }
 
     #[test]
@@ -492,10 +520,34 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.0.0.1")));
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.0.0.254")));
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.0.1.1")));
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", Some("192.168.0.1")));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.0.0.1")
+        ));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.0.0.254")
+        ));
+        assert!(!policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.0.1.1")
+        ));
+        assert!(!policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("192.168.0.1")
+        ));
     }
 
     #[test]
@@ -510,8 +562,20 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.255.255.255")));
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", Some("11.0.0.1")));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.255.255.255")
+        ));
+        assert!(!policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("11.0.0.1")
+        ));
     }
 
     #[test]
@@ -526,9 +590,27 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("fd00::1")));
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("fd00:abcd::1")));
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", Some("fe80::1")));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("fd00::1")
+        ));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("fd00:abcd::1")
+        ));
+        assert!(!policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("fe80::1")
+        ));
     }
 
     #[test]
@@ -573,9 +655,27 @@ mod tests {
             one_shot: false,
             notarize_on_use: false,
         };
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("192.168.1.50")));
-        assert!(policy.is_access_allowed(Utc::now(), 0, None, "view", Some("10.0.0.42")));
-        assert!(!policy.is_access_allowed(Utc::now(), 0, None, "view", Some("192.168.1.51")));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("192.168.1.50")
+        ));
+        assert!(policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("10.0.0.42")
+        ));
+        assert!(!policy.is_access_allowed(
+            OffsetDateTime::now_utc(),
+            0,
+            None,
+            "view",
+            Some("192.168.1.51")
+        ));
     }
 
     mod classification_rules {
