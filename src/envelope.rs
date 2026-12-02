@@ -156,8 +156,8 @@ pub fn decrypt_inline_envelope(
 
     let blob_data = STANDARD.decode(enc_blob_b64).ok()?;
     let decrypted = decrypt_blob_bytes(&blob_data, item_key, user_id).ok()?;
-    // Envelopes written before their client padded stay readable (#267).
-    let envelope_bytes = crate::padding::unpad_or_raw(&decrypted);
+    // Every envelope is padded; prod held no unpadded blob (#267 phase 5).
+    let envelope_bytes = crate::padding::unpad_exact(&decrypted).ok()?;
     let blob: SecretBlob = serde_json::from_slice(envelope_bytes).ok()?;
     if blob.is_secret() || blob.is_file() {
         Some(blob)

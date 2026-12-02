@@ -343,37 +343,14 @@ pub fn pad_plaintext_impl(data: &[u8]) -> Vec<u8> {
     crate::padding::pad_plaintext(data)
 }
 
-/// FFI unpad for blobs that may predate padding: the payload of a padded
-/// blob, or the blob itself when it wasn't padded.
+/// FFI [`crate::padding::unpad_exact`]: the payload of a padded blob, or
+/// the [`crate::padding::PadError`] as a string.
 ///
-/// Same as [`unpad_or_raw_impl`]. It used to fall back only when the length
-/// prefix didn't fit, which truncated unpadded files whose first bytes read
-/// as a length (MP4, MOV, HEIC). It now requires the exact bucket size
-/// (#267). Old blobs stay readable until a backfill pads them; see
-/// `doc/PADDING_BACKFILL_PLAN.md`.
-///
-/// Call sites that *can* prove their input is always padded use
-/// [`unpad_plaintext_strict_impl`] instead.
-pub fn unpad_plaintext_impl(data: &[u8]) -> Vec<u8> {
-    crate::padding::unpad_or_raw(data).to_vec()
-}
-
-/// FFI [`crate::padding::unpad_or_raw`]: the payload of a padded blob, or
-/// the blob itself when it wasn't padded. Never truncates (#267).
-pub fn unpad_or_raw_impl(data: &[u8]) -> Vec<u8> {
-    crate::padding::unpad_or_raw(data).to_vec()
-}
-
-/// Strict FFI unpad: propagates [`crate::padding::PadError`] as a string.
-///
-/// Use from call sites that can prove every blob they read was written by a
-/// padding-era client — currently only anonymous drop blobs, which are created
-/// fresh by `encryptFileBytesAnonymous` and never migrated (see
-/// `doc/UNPAD_AUDIT_REPORT.md`). Every other FFI caller must keep using
-/// [`unpad_plaintext_impl`] until the padding backfill for item/file blobs
-/// completes. Tracked under #129 L-1.
+/// The only FFI unpad. Every writer pads, and prod held no unpadded blob
+/// when this went strict (#267 phase 5, `doc/PADDING_BACKFILL_PLAN.md`), so
+/// there's no lenient variant to fall back to.
 pub fn unpad_plaintext_strict_impl(data: &[u8]) -> Result<Vec<u8>, String> {
-    crate::padding::unpad(data)
+    crate::padding::unpad_exact(data)
         .map(|d| d.to_vec())
         .map_err(|e| e.to_string())
 }
@@ -534,8 +511,7 @@ pub fn decrypt_blob_versioned_impl(
     let decrypted =
         crate::envelope::decrypt_blob_bytes_versioned(blob_data, &ik, user_id, format_version)
             .map_err(|e| e.to_string())?;
-    // Blobs written before their client padded stay readable (#267).
-    let unpadded = crate::padding::unpad_or_raw(&decrypted);
+    let unpadded = crate::padding::unpad_exact(&decrypted).map_err(|e| e.to_string())?;
     Ok(Zeroizing::new(unpadded.to_vec()))
 }
 
@@ -1053,49 +1029,46 @@ mod tests {
     use crate::padding::pad_plaintext;
 
     #[test]
-    fn unpad_lenient_and_strict_agree_on_padded_input() {
+    fn unpad_strict_returns_the_payload_of_padded_input() {
         let padded = pad_plaintext(b"hello world");
-        assert_eq!(unpad_plaintext_impl(&padded), b"hello world");
         assert_eq!(
             unpad_plaintext_strict_impl(&padded).unwrap(),
             b"hello world"
         );
     }
 
-    #[test]
-    fn unpad_lenient_passes_through_unpadded_input() {
-        // Legacy pre-padding plaintext: the 4-byte prefix overruns the buffer.
-        // The lenient binding hands back the raw bytes — this is what keeps the
-        // six remaining vault-ui catch sites working. See #129 L-1.
-        let legacy = b"not padded at all";
-        assert_eq!(unpad_plaintext_impl(legacy), legacy);
-    }
-
     // #267: an unpadded MP4 starts with a box size that reads as a fitting
-    // length prefix. The lenient binding used to return its first 32 bytes,
-    // so vault-ui and Python downloaded a truncated file.
+    // length prefix. A prefix-only unpad returned its first 32 bytes; the
+    // exact test refuses it instead of truncating.
     #[test]
-    fn unpad_lenient_keeps_an_unpadded_mp4_whole() {
+    fn unpad_strict_rejects_an_unpadded_mp4() {
         let mut mp4 = vec![0x00, 0x00, 0x00, 0x20];
         mp4.extend_from_slice(b"ftypisom");
         mp4.resize(5000, 0xCD);
-        assert_eq!(unpad_plaintext_impl(&mp4), mp4);
+        let err = unpad_plaintext_strict_impl(&mp4).unwrap_err();
+        assert!(
+            err.contains("not the padded size"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
-    fn decrypt_blob_keeps_an_unpadded_mp4_whole() {
+    fn decrypt_blob_requires_padding() {
         let key = [9u8; 32];
         let mut mp4 = vec![0x00, 0x00, 0x00, 0x18];
         mp4.extend_from_slice(b"ftypheic");
         mp4.resize(3000, 0x11);
         let aad = b"item:u-267";
-        for plain in [mp4.clone(), crate::padding::pad_plaintext(&mp4)] {
-            let enc = crate::crypto::encrypt_item_v1(&key, &plain, aad).unwrap();
+        let blob_of = |plain: &[u8]| {
+            let enc = crate::crypto::encrypt_item_v1(&key, plain, aad).unwrap();
             let mut blob = vec![crate::crypto::CIPHERTEXT_V1];
             blob.extend_from_slice(&enc.nonce);
             blob.extend_from_slice(&enc.ciphertext);
-            assert_eq!(&*decrypt_blob_impl(&key, &blob, "u-267").unwrap(), &mp4);
-        }
+            blob
+        };
+        let padded = blob_of(&crate::padding::pad_plaintext(&mp4));
+        assert_eq!(&*decrypt_blob_impl(&key, &padded, "u-267").unwrap(), &mp4);
+        assert!(decrypt_blob_impl(&key, &blob_of(&mp4), "u-267").is_err());
     }
 
     #[test]
@@ -1113,12 +1086,9 @@ mod tests {
 
     #[test]
     fn unpad_strict_rejects_tampered_length_prefix() {
-        // AEAD-valid plaintext whose length prefix was corrupted: the lenient
-        // binding silently yields the whole padded buffer (the failure mode
-        // that corrupts drop downloads), the strict one errors.
+        // AEAD-valid plaintext whose length prefix was corrupted.
         let mut padded = pad_plaintext(b"secret");
         padded[0] = 0xFF;
-        assert_eq!(unpad_plaintext_impl(&padded), padded);
         assert!(unpad_plaintext_strict_impl(&padded).is_err());
     }
 }

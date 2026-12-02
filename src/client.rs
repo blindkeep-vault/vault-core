@@ -266,8 +266,7 @@ pub fn decrypt_owned_item(
     let item_key = unwrap_item_key(&enc_key, wrapped_key, nonce, &w_aad)?;
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, user_id)?;
-    // Items written before their client padded stay readable (#267).
-    let unpadded = crate::padding::unpad_or_raw(&decrypted);
+    let unpadded = crate::padding::unpad_exact(&decrypted)?;
     let blob: SecretBlob = serde_json::from_slice(unpadded)?;
     Ok(blob)
 }
@@ -342,10 +341,8 @@ pub fn decrypt_granted_item(
     )?;
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, grantor_id)?;
-    // Every writer pads since #267, and vault-ui and Python always have;
-    // without this, a padded item fell through to the raw-text branch
-    // below with its length prefix and random tail.
-    let plaintext = crate::padding::unpad_or_raw(&decrypted);
+    // Every writer pads (#267).
+    let plaintext = crate::padding::unpad_exact(&decrypted)?;
 
     // Try parsing as SecretBlob; if it fails, wrap raw content
     match serde_json::from_slice::<SecretBlob>(plaintext) {
@@ -576,9 +573,8 @@ pub fn decrypt_group_name(
         return Err(ClientError::Crypto(CryptoError::DecryptionFailed));
     };
 
-    // Groups written before #267 aren't padded.
     let parsed: serde_json::Value =
-        serde_json::from_slice(crate::padding::unpad_or_raw(&plaintext))?;
+        serde_json::from_slice(crate::padding::unpad_exact(&plaintext)?)?;
     parsed["name"]
         .as_str()
         .map(|s| s.to_string())
@@ -946,8 +942,7 @@ pub fn decrypt_link_grant(
     item_key.copy_from_slice(&item_key_plain);
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, grantor_id)?;
-    // Items written before their client padded stay readable (#267).
-    let unpadded = crate::padding::unpad_or_raw(&decrypted);
+    let unpadded = crate::padding::unpad_exact(&decrypted)?;
 
     match serde_json::from_slice::<SecretBlob>(unpadded) {
         Ok(blob) => Ok(blob),
@@ -1098,7 +1093,7 @@ mod tests {
         let decrypted =
             crate::envelope::decrypt_blob_bytes(&prepared.encrypted_file, &file_key, user_id)
                 .unwrap();
-        let unpadded = padding::unpad(&decrypted).expect("file blob is V1-padded");
+        let unpadded = padding::unpad_exact(&decrypted).expect("file blob is V1-padded");
         assert_eq!(unpadded, file_data);
     }
 
@@ -1218,30 +1213,30 @@ mod tests {
         );
     }
 
-    // Groups the CLI wrote before #267 must stay readable.
+    // Prod held no unpadded group when readers went strict (#267 phase 5).
     #[test]
-    fn decrypt_group_name_reads_an_unpadded_group() {
+    fn decrypt_group_name_rejects_an_unpadded_group() {
         let mk = test_master_key();
         let user_id = "legacy-group";
         let enc_key = crypto::derive_subkey(&mk, b"vault-enc").unwrap();
         let group_key = random_key();
         let blob = encrypt_blob_v1(&group_key, br#"{"name":"Old"}"#, &group_aad(user_id)).unwrap();
         let wrapped = crypto::encrypt_item_v1(&enc_key, &*group_key, &wrap_aad(user_id)).unwrap();
-        let name = decrypt_group_name(
+        let res = decrypt_group_name(
             &mk,
             user_id,
             &wrapped.ciphertext,
             &wrapped.nonce,
             &STANDARD.encode(blob),
-        )
-        .unwrap();
-        assert_eq!(name, "Old");
+        );
+        assert!(matches!(res, Err(ClientError::Padding(_))));
     }
 
     // vault-ui has always padded its items. A grantee reading one through
-    // decrypt_granted_item got the padded buffer back as text.
+    // decrypt_granted_item got the padded buffer back as text. Unpadded items
+    // are refused since readers went strict (#267 phase 5).
     #[test]
-    fn decrypt_granted_item_reads_a_padded_and_an_unpadded_item() {
+    fn decrypt_granted_item_reads_padded_and_refuses_unpadded() {
         let grantor = "grantor-267";
         let (privkey, pubkey) = crypto::generate_x25519_keypair();
         for padded in [true, false] {
@@ -1261,9 +1256,12 @@ mod tests {
                 &grant.grant_wrapped_key,
                 &blob,
                 grantor,
-            )
-            .unwrap();
-            assert_eq!(got.secret_value(), Some("secret"), "padded: {padded}");
+            );
+            if padded {
+                assert_eq!(got.unwrap().secret_value(), Some("secret"));
+            } else {
+                assert!(matches!(got, Err(ClientError::Padding(_))));
+            }
         }
     }
 

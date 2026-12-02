@@ -20,10 +20,10 @@ pub enum PadError {
 /// Remove padding: extract original data using the 4-byte BE length prefix.
 ///
 /// Returns `Err` if the prefix is missing or declares more bytes than the
-/// input contains. Callers that legitimately accept un-padded legacy V0 input
-/// must handle the error explicitly (e.g. `unpad(d).unwrap_or(d)`); see
-/// `client::decrypt_link_grant` for the canonical legacy fallback.
-pub fn unpad(data: &[u8]) -> Result<&[u8], PadError> {
+/// input contains. It doesn't check the bucket size, so it accepts unpadded
+/// input whose first 4 bytes happen to fit, and is crate-private for that
+/// reason: readers outside the drop code use [`unpad_exact`] (#267).
+pub(crate) fn unpad(data: &[u8]) -> Result<&[u8], PadError> {
     if data.len() < 4 {
         return Err(PadError::TooShort(data.len()));
     }
@@ -56,15 +56,6 @@ pub fn unpad_exact(data: &[u8]) -> Result<&[u8], PadError> {
         });
     }
     Ok(payload)
-}
-
-/// [`unpad_exact`], or the input itself when it wasn't padded.
-///
-/// For readers that must still accept blobs written before their writer
-/// padded (#267). Unlike `unpad(d).unwrap_or(d)`, it never truncates an
-/// unpadded blob.
-pub fn unpad_or_raw(data: &[u8]) -> &[u8] {
-    unpad_exact(data).unwrap_or(data)
 }
 
 /// Calculate padded bucket size for a given plaintext length.
@@ -191,14 +182,13 @@ mod tests {
             let data = vec![7u8; len];
             let padded = pad_plaintext(&data);
             assert_eq!(unpad_exact(&padded).unwrap(), &data[..], "len {len}");
-            assert_eq!(unpad_or_raw(&padded), &data[..], "len {len}");
         }
     }
 
     // An unpadded MP4 starts with a box size that reads as a fitting
-    // length. `unpad` truncates it; the exact test keeps it whole (#267).
+    // length. `unpad` truncates it; the exact test rejects it (#267).
     #[test]
-    fn unpad_or_raw_keeps_an_unpadded_mp4_whole() {
+    fn unpad_exact_rejects_an_unpadded_mp4() {
         let mut mp4 = vec![0x00, 0x00, 0x00, 0x20];
         mp4.extend_from_slice(b"ftypisom");
         mp4.resize(3000, 0xAB);
@@ -210,13 +200,12 @@ mod tests {
                 len: 3000
             })
         ));
-        assert_eq!(unpad_or_raw(&mp4), &mp4[..]);
     }
 
     #[test]
-    fn unpad_or_raw_keeps_legacy_json() {
+    fn unpad_exact_rejects_legacy_json() {
         let legacy = br#"{"name":"old","content":"v"}"#;
-        assert_eq!(unpad_or_raw(legacy), &legacy[..]);
+        assert!(unpad_exact(legacy).is_err());
     }
 
     #[test]
