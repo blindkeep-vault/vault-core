@@ -233,8 +233,23 @@ pub fn prepare_item_create(
         file_wrapped_key: None,
         file_nonce: None,
     };
+    let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
+    prepare_item_create_with_enc_key(&enc_key, user_id, &blob)
+}
+
+/// Prepare an encrypted item from an envelope, given the enc subkey
+/// (`HKDF(master_key, "vault-enc")`) instead of the master key.
+///
+/// For clients that hold only the enc subkey, such as vault-desktop, which
+/// receives it from vault-ui after login (#363). Writes the same format as
+/// [`prepare_item_create`].
+pub fn prepare_item_create_with_enc_key(
+    enc_key: &[u8; 32],
+    user_id: &str,
+    blob: &SecretBlob,
+) -> Result<PreparedItem, ClientError> {
     // Padded like every other item writer (#267).
-    let blob_json = crate::padding::pad_plaintext(&serde_json::to_vec(&blob)?);
+    let blob_json = crate::padding::pad_plaintext(&serde_json::to_vec(blob)?);
 
     let item_key = random_key();
     let blob_aad = item_aad(user_id);
@@ -242,9 +257,8 @@ pub fn prepare_item_create(
     let blob_data = encrypt_blob_v1(&item_key, &blob_json, &blob_aad)?;
     let blob_b64 = STANDARD.encode(&blob_data);
 
-    let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
     let w_aad = wrap_aad(user_id);
-    let wrapped = crypto::encrypt_item_v1(&enc_key, &*item_key, &w_aad)?;
+    let wrapped = crypto::encrypt_item_v1(enc_key, &*item_key, &w_aad)?;
 
     Ok(PreparedItem {
         encrypted_blob_b64: blob_b64,
@@ -265,13 +279,41 @@ pub fn decrypt_owned_item(
     blob_data: &[u8],
 ) -> Result<SecretBlob, ClientError> {
     let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
-    let w_aad = wrap_aad(user_id);
-    let item_key = unwrap_item_key(&enc_key, wrapped_key, nonce, &w_aad)?;
+    decrypt_owned_item_with_enc_key(&enc_key, user_id, wrapped_key, nonce, blob_data)
+}
+
+/// [`decrypt_owned_item`], given the enc subkey instead of the master key.
+pub fn decrypt_owned_item_with_enc_key(
+    enc_key: &[u8; 32],
+    user_id: &str,
+    wrapped_key: &[u8],
+    nonce: &[u8],
+    blob_data: &[u8],
+) -> Result<SecretBlob, ClientError> {
+    let item_key = unwrap_item_key(enc_key, wrapped_key, nonce, &wrap_aad(user_id))?;
 
     let decrypted = crate::envelope::decrypt_blob_bytes(blob_data, &item_key, user_id)?;
     let unpadded = crate::padding::unpad_exact(&decrypted)?;
     let blob: SecretBlob = serde_json::from_slice(unpadded)?;
     Ok(blob)
+}
+
+/// Decrypt a file item's file blob, given the enc subkey and the envelope
+/// that [`decrypt_owned_item_with_enc_key`] returned.
+///
+/// Returns the file bytes with the padding removed.
+pub fn decrypt_owned_file_with_enc_key(
+    enc_key: &[u8; 32],
+    user_id: &str,
+    envelope: &SecretBlob,
+    encrypted_file: &[u8],
+) -> Result<Vec<u8>, ClientError> {
+    let (Some(wrapped), Some(nonce)) = (&envelope.file_wrapped_key, &envelope.file_nonce) else {
+        return Err(ClientError::Crypto(CryptoError::DecryptionFailed));
+    };
+    let file_key = unwrap_item_key(enc_key, wrapped, nonce, &wrap_aad(user_id))?;
+    let decrypted = crate::envelope::decrypt_blob_bytes(encrypted_file, &file_key, user_id)?;
+    Ok(crate::padding::unpad_exact(&decrypted)?.to_vec())
 }
 
 /// Decrypt an owned item's inline envelope (base64-encoded, padded).
@@ -384,9 +426,21 @@ pub fn prepare_file_item(
     mime_type: &str,
     file_data: &[u8],
 ) -> Result<PreparedFileItem, ClientError> {
+    let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
+    prepare_file_item_with_enc_key(&enc_key, user_id, label, filename, mime_type, file_data)
+}
+
+/// [`prepare_file_item`], given the enc subkey instead of the master key.
+pub fn prepare_file_item_with_enc_key(
+    enc_key: &[u8; 32],
+    user_id: &str,
+    label: &str,
+    filename: &str,
+    mime_type: &str,
+    file_data: &[u8],
+) -> Result<PreparedFileItem, ClientError> {
     let blob_aad = item_aad(user_id);
     let w_aad = wrap_aad(user_id);
-    let enc_key = crypto::derive_subkey(master_key, b"vault-enc")?;
 
     // Encrypt file data with its own key
     let file_key = random_key();
@@ -394,7 +448,7 @@ pub fn prepare_file_item(
     let encrypted_file = encrypt_blob_v1(&file_key, &padded_file, &blob_aad)?;
 
     // Wrap file key (stored inside the envelope)
-    let file_wrapped = crypto::encrypt_item_v1(&enc_key, &*file_key, &w_aad)?;
+    let file_wrapped = crypto::encrypt_item_v1(enc_key, &*file_key, &w_aad)?;
 
     // Build metadata envelope
     let envelope = SecretBlob {
@@ -418,7 +472,7 @@ pub fn prepare_file_item(
     let envelope_b64 = STANDARD.encode(&envelope_data);
 
     // Wrap envelope key
-    let wrapped = crypto::encrypt_item_v1(&enc_key, &*envelope_key, &w_aad)?;
+    let wrapped = crypto::encrypt_item_v1(enc_key, &*envelope_key, &w_aad)?;
 
     Ok(PreparedFileItem {
         envelope_b64,
@@ -1003,6 +1057,77 @@ mod tests {
 
     fn test_master_key() -> MasterKey {
         MasterKey::from_bytes([42u8; 32])
+    }
+
+    fn envelope(name: &str, content: &str) -> SecretBlob {
+        SecretBlob {
+            name: name.into(),
+            content: Some(content.into()),
+            label: None,
+            item_type: Some("note".into()),
+            value: None,
+            filename: None,
+            mime_type: None,
+            file_size: None,
+            file_wrapped_key: None,
+            file_nonce: None,
+        }
+    }
+
+    // #363: vault-desktop holds only the enc subkey. Its items must be
+    // ordinary items that the master-key readers open, and the reverse.
+    #[test]
+    fn enc_key_writer_and_master_key_reader_agree() {
+        let mk = test_master_key();
+        let user_id = "desktop-user";
+        let enc_key = crypto::derive_subkey(&mk, b"vault-enc").unwrap();
+
+        let p =
+            prepare_item_create_with_enc_key(&enc_key, user_id, &envelope("Wifi", "pw")).unwrap();
+        let blob = STANDARD.decode(&p.encrypted_blob_b64).unwrap();
+        let read = decrypt_owned_item(&mk, user_id, &p.wrapped_key, &p.nonce, &blob).unwrap();
+        assert_eq!(read.name, "Wifi");
+        assert_eq!(read.secret_value(), Some("pw"));
+
+        let p = prepare_item_create(&mk, user_id, "Web", "x", None).unwrap();
+        let blob = STANDARD.decode(&p.encrypted_blob_b64).unwrap();
+        let read =
+            decrypt_owned_item_with_enc_key(&enc_key, user_id, &p.wrapped_key, &p.nonce, &blob)
+                .unwrap();
+        assert_eq!(read.name, "Web");
+    }
+
+    #[test]
+    fn enc_key_file_item_roundtrip() {
+        let mk = test_master_key();
+        let user_id = "desktop-user";
+        let enc_key = crypto::derive_subkey(&mk, b"vault-enc").unwrap();
+        let data = b"file bytes".to_vec();
+
+        let p = prepare_file_item_with_enc_key(
+            &enc_key,
+            user_id,
+            "Scan",
+            "scan.pdf",
+            "application/pdf",
+            &data,
+        )
+        .unwrap();
+        // The master-key reader opens the envelope the enc-key writer made.
+        let env =
+            decrypt_owned_inline_envelope(&mk, user_id, &p.wrapped_key, &p.nonce, &p.envelope_b64)
+                .unwrap();
+        assert_eq!(env.filename.as_deref(), Some("scan.pdf"));
+        let file =
+            decrypt_owned_file_with_enc_key(&enc_key, user_id, &env, &p.encrypted_file).unwrap();
+        assert_eq!(file, data);
+    }
+
+    #[test]
+    fn decrypt_owned_file_refuses_an_envelope_without_a_file_key() {
+        let enc_key = crypto::derive_subkey(&test_master_key(), b"vault-enc").unwrap();
+        let res = decrypt_owned_file_with_enc_key(&enc_key, "u", &envelope("a", "b"), &[1, 2, 3]);
+        assert!(res.is_err());
     }
 
     #[test]
