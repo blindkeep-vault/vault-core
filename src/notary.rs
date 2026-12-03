@@ -153,6 +153,99 @@ pub fn builtin_keys() -> Vec<TrustedKey> {
     parse_key_list(BUILTIN_KEYS_JSON).expect("notary-keys.json is valid (tested)")
 }
 
+/// Parse a server's `GET /notary/keys` response into the same form as the
+/// published list, so the two can be compared with [`compare_key_lists`].
+pub fn parse_server_keys(json: &serde_json::Value) -> Result<Vec<TrustedKey>, CertificateError> {
+    let bad = |msg: String| CertificateError::KeyList(msg);
+    let millis = |v: &serde_json::Value| -> Result<Option<i64>, CertificateError> {
+        match v {
+            serde_json::Value::Null => Ok(None),
+            serde_json::Value::String(s) => crate::timestamp::parse_rfc3339(s)
+                .map(|t| Some(crate::timestamp::millis(t)))
+                .map_err(|e| bad(format!("bad timestamp {s}: {e}"))),
+            other => Err(bad(format!("bad timestamp {other}"))),
+        }
+    };
+    json["keys"]
+        .as_array()
+        .ok_or_else(|| bad("response has no `keys` array".into()))?
+        .iter()
+        .map(|k| {
+            let key_id = k["key_id"]
+                .as_str()
+                .ok_or_else(|| bad("key without key_id".into()))?
+                .to_string();
+            let public_key: [u8; 32] = k["public_key"]
+                .as_str()
+                .and_then(|s| STANDARD.decode(s).ok())
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| bad(format!("key {key_id}: bad public_key")))?;
+            Ok(TrustedKey {
+                key_id,
+                public_key,
+                valid_until: millis(&k["valid_until"])?,
+                revoked_at: millis(&k["revoked_at"])?,
+            })
+        })
+        .collect()
+}
+
+/// Differences between the published key list and a server's key history,
+/// one line each. Empty means they agree.
+///
+/// A server key missing from the published list means a rotation whose key
+/// wasn't published yet, or a key the server shouldn't have. A published key
+/// missing from the server, or a key whose public key, `valid_until` or
+/// `revoked_at` differs, means one side was changed without the other.
+/// Timestamps are compared to the millisecond.
+pub fn compare_key_lists(published: &[TrustedKey], server: &[TrustedKey]) -> Vec<String> {
+    let fmt = |t: Option<i64>| match t {
+        None => "none".to_string(),
+        Some(ms) => crate::timestamp::from_millis(ms)
+            .map(crate::timestamp::to_rfc3339)
+            .unwrap_or_else(|| ms.to_string()),
+    };
+    let mut out = Vec::new();
+    for s in server {
+        match published.iter().find(|p| p.key_id == s.key_id) {
+            None => out.push(format!(
+                "{}: on the server, not in the published list",
+                s.key_id
+            )),
+            Some(p) => {
+                if p.public_key != s.public_key {
+                    out.push(format!("{}: public keys differ", s.key_id));
+                }
+                if p.valid_until != s.valid_until {
+                    out.push(format!(
+                        "{}: valid_until is {} published, {} on the server",
+                        s.key_id,
+                        fmt(p.valid_until),
+                        fmt(s.valid_until)
+                    ));
+                }
+                if p.revoked_at != s.revoked_at {
+                    out.push(format!(
+                        "{}: revoked_at is {} published, {} on the server",
+                        s.key_id,
+                        fmt(p.revoked_at),
+                        fmt(s.revoked_at)
+                    ));
+                }
+            }
+        }
+    }
+    for p in published {
+        if !server.iter().any(|s| s.key_id == p.key_id) {
+            out.push(format!(
+                "{}: in the published list, not on the server",
+                p.key_id
+            ));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyStatus {
@@ -415,6 +508,42 @@ mod tests {
         plain.update(b);
         let plain: [u8; 32] = plain.finalize().into();
         assert_ne!(rotation_content_hash(&a, &b), plain);
+    }
+
+    #[test]
+    fn key_lists_agree_and_differences_are_named() {
+        let a = TrustedKey {
+            valid_until: Some(1_764_766_614_526),
+            ..TrustedKey::current(sk(1).verifying_key().to_bytes())
+        };
+        let b = TrustedKey::current(sk(2).verifying_key().to_bytes());
+        let server = json!({"keys": [
+            {"key_id": a.key_id, "public_key": STANDARD.encode(a.public_key),
+             "valid_until": "2025-12-03T12:56:54.526+00:00", "revoked_at": null, "current": false},
+            {"key_id": b.key_id, "public_key": STANDARD.encode(b.public_key),
+             "valid_until": null, "revoked_at": null, "current": true},
+        ]});
+        let parsed = parse_server_keys(&server).unwrap();
+        assert!(compare_key_lists(&[a.clone(), b.clone()], &parsed).is_empty());
+
+        // The rotation's key not published yet.
+        let diffs = compare_key_lists(std::slice::from_ref(&a), &parsed);
+        assert_eq!(diffs.len(), 1);
+        assert!(diffs[0].contains("not in the published list"), "{diffs:?}");
+
+        // A revocation recorded on one side only.
+        let mut revoked = a.clone();
+        revoked.revoked_at = Some(1);
+        let diffs = compare_key_lists(&[revoked, b.clone()], &parsed);
+        assert!(diffs.iter().any(|d| d.contains("revoked_at")), "{diffs:?}");
+
+        // A published key the server doesn't know.
+        let c = TrustedKey::current(sk(3).verifying_key().to_bytes());
+        let diffs = compare_key_lists(&[a, b, c], &parsed);
+        assert!(
+            diffs.iter().any(|d| d.contains("not on the server")),
+            "{diffs:?}"
+        );
     }
 
     #[test]
