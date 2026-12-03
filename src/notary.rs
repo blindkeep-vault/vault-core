@@ -69,6 +69,26 @@ pub fn key_id(public_key: &[u8; 32]) -> String {
         .collect()
 }
 
+/// Event type of the record that hands the notary over from one key to the
+/// next. The retiring key signs it, so it can only be written by whoever held
+/// that key.
+pub const KEY_ROTATION_EVENT: &str = "notary.key_rotation";
+
+/// Domain separator for [`rotation_content_hash`].
+const KEY_ROTATION_DOMAIN: &[u8] = b"blindkeep/notary-key-rotation/v1";
+
+/// Content hash of a key-rotation record:
+/// `SHA-256("blindkeep/notary-key-rotation/v1" || old_public_key || new_public_key)`.
+/// A verifier recomputes it to confirm that a `notary.key_rotation`
+/// certificate, signed by the old key, names the new one.
+pub fn rotation_content_hash(old_public_key: &[u8; 32], new_public_key: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(KEY_ROTATION_DOMAIN);
+    h.update(old_public_key);
+    h.update(new_public_key);
+    h.finalize().into()
+}
+
 #[derive(Deserialize)]
 struct KeyListFile {
     version: u32,
@@ -384,6 +404,17 @@ mod tests {
 
     fn sk(n: u8) -> SigningKey {
         SigningKey::from_bytes(&[n; 32])
+    }
+
+    #[test]
+    fn rotation_content_hash_is_ordered_and_domain_separated() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_ne!(rotation_content_hash(&a, &b), rotation_content_hash(&b, &a));
+        let mut plain = Sha256::new();
+        plain.update(a);
+        plain.update(b);
+        let plain: [u8; 32] = plain.finalize().into();
+        assert_ne!(rotation_content_hash(&a, &b), plain);
     }
 
     #[test]

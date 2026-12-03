@@ -5,6 +5,13 @@
       "key_id": "e62203dbd25df400",
       "algorithm": "Ed25519",
       "public_key": "stMb1ECoQRBr0ETp42+yTleLDjHPVGOdC82xcN6W4Jk=",
+      "valid_until": "2026-12-03T12:56:54.52671Z",
+      "revoked_at": null
+    },
+    {
+      "key_id": "a0221bfbefae023c",
+      "algorithm": "Ed25519",
+      "public_key": "Ckixa2Xu3eVVje6KLY+jv1nyaAFGxfkqwFDYdcU9X1g=",
       "valid_until": null,
       "revoked_at": null
     }
