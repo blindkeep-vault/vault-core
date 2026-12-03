@@ -14,6 +14,7 @@ pub mod hashing;
 pub mod merkle;
 #[cfg(feature = "server")]
 pub mod network;
+pub mod notary;
 pub mod padding;
 #[cfg(feature = "drops")]
 pub mod parsing;

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "key_id": "e62203dbd25df400",
+      "algorithm": "Ed25519",
+      "public_key": "stMb1ECoQRBr0ETp42+yTleLDjHPVGOdC82xcN6W4Jk=",
+      "valid_until": null,
+      "revoked_at": null
+    }
+  ]
+}
