@@ -294,6 +294,96 @@ pub fn unwrap_key_xwing_impl(
         .map_err(|e| e.to_string())
 }
 
+/// One of a grant's other keys, for [`wrap_grant_xwing_impl`] and
+/// [`unwrap_grant_xwing_impl`]. `label` is `file`, `item` or `item-file`;
+/// `item` and `item-file` need `item_id`. `key` is the key to wrap, or the
+/// wrapped key to open.
+#[cfg(feature = "xwing")]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct GrantSubKeyEntry {
+    pub label: String,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    pub key: Vec<u8>,
+}
+
+#[cfg(feature = "xwing")]
+fn sub_key_label(entry: &GrantSubKeyEntry) -> Result<crate::xwing::SubKeyLabel<'_>, String> {
+    use crate::xwing::SubKeyLabel;
+    let item_id = || match entry.item_id.as_deref() {
+        Some(id) if !id.is_empty() => Ok(id),
+        _ => Err(format!("sub-key label {} needs an item_id", entry.label)),
+    };
+    match entry.label.as_str() {
+        "file" if entry.item_id.is_none() => Ok(SubKeyLabel::File),
+        "file" => Err("sub-key label file takes no item_id".into()),
+        "item" => Ok(SubKeyLabel::Item {
+            item_id: item_id()?,
+        }),
+        "item-file" => Ok(SubKeyLabel::ItemFile {
+            item_id: item_id()?,
+        }),
+        other => Err(format!("unknown sub-key label: {other}")),
+    }
+}
+
+/// Wrap a grant to an X-Wing key: the main key under `grant:{target_id}`, and
+/// each sub-key under its label. Returns (kem_ciphertext, wrapped_key,
+/// wrapped sub-keys in the order given).
+#[cfg(feature = "xwing")]
+#[allow(clippy::type_complexity)]
+pub fn wrap_grant_xwing_impl(
+    main_key: &[u8],
+    recipient_pubkey: &[u8],
+    target_id: &str,
+    sub_keys: &[GrantSubKeyEntry],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<Vec<u8>>), String> {
+    if target_id.is_empty() {
+        return Err("target id must not be empty".into());
+    }
+    let mk = Zeroizing::new(bytes_to_key32(main_key, "main key")?);
+    let (wrapped, sub) = crate::xwing::wrap_grant_xwing(&mk, recipient_pubkey, target_id)
+        .map_err(|e| e.to_string())?;
+    let wrapped_subs = sub_keys
+        .iter()
+        .map(|entry| {
+            let label = sub_key_label(entry)?;
+            let key = Zeroizing::new(bytes_to_key32(&entry.key, "sub-key")?);
+            sub.wrap(&key, label).map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((wrapped.kem_ciphertext, wrapped.wrapped_key, wrapped_subs))
+}
+
+/// Open a grant wrapped by [`wrap_grant_xwing_impl`] with the recipient's
+/// master key. Returns the main key and the sub-keys in the order given.
+/// Fails as a whole if any of them fails to open.
+#[cfg(feature = "xwing")]
+#[allow(clippy::type_complexity)]
+pub fn unwrap_grant_xwing_impl(
+    master_key: &[u8],
+    kem_ciphertext: &[u8],
+    wrapped_key: &[u8],
+    target_id: &str,
+    sub_keys: &[GrantSubKeyEntry],
+) -> Result<(Zeroizing<Vec<u8>>, Vec<Zeroizing<Vec<u8>>>), String> {
+    let mk = mk_from_bytes(master_key)?;
+    let seed = crate::xwing::xwing_seed_from_master_key(&mk).map_err(|e| e.to_string())?;
+    let (main, sub) =
+        crate::xwing::unwrap_grant_xwing(&seed, kem_ciphertext, wrapped_key, target_id)
+            .map_err(|e| e.to_string())?;
+    let keys = sub_keys
+        .iter()
+        .map(|entry| {
+            let label = sub_key_label(entry)?;
+            sub.unwrap(&entry.key, label)
+                .map(|k| Zeroizing::new(k.to_vec()))
+                .map_err(|e| format!("{}: {e}", label.as_string()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((Zeroizing::new(main.to_vec()), keys))
+}
+
 // ---------------------------------------------------------------------------
 // Symmetric key wrapping
 // ---------------------------------------------------------------------------
@@ -1159,5 +1249,52 @@ mod tests {
         let mut padded = pad_plaintext(b"secret");
         padded[0] = 0xFF;
         assert!(unpad_plaintext_strict_impl(&padded).is_err());
+    }
+
+    #[cfg(feature = "xwing")]
+    #[test]
+    fn grant_xwing_bindings_round_trip_and_validate_labels() {
+        let master = [0x09u8; 32];
+        let pk = xwing_public_key_impl(&master).unwrap();
+        let entry = |label: &str, item_id: Option<&str>, key: Vec<u8>| GrantSubKeyEntry {
+            label: label.into(),
+            item_id: item_id.map(str::to_string),
+            key,
+        };
+        let subs = vec![
+            entry("file", None, vec![1; 32]),
+            entry("item", Some("i1"), vec![2; 32]),
+            entry("item-file", Some("i1"), vec![3; 32]),
+        ];
+        let (ct, wk, wrapped) = wrap_grant_xwing_impl(&[7; 32], &pk, "t", &subs).unwrap();
+        assert_eq!(wrapped.len(), 3);
+
+        let opened: Vec<_> = subs
+            .iter()
+            .zip(&wrapped)
+            .map(|(e, w)| entry(&e.label, e.item_id.as_deref(), w.clone()))
+            .collect();
+        let (main, keys) = unwrap_grant_xwing_impl(&master, &ct, &wk, "t", &opened).unwrap();
+        assert_eq!(*main, vec![7; 32]);
+        for (k, e) in keys.iter().zip(&subs) {
+            assert_eq!(**k, e.key);
+        }
+
+        // Labels are checked before anything is wrapped.
+        for bad in [
+            entry("file", Some("i1"), vec![1; 32]),
+            entry("item", None, vec![1; 32]),
+            entry("item", Some(""), vec![1; 32]),
+            entry("items", Some("i1"), vec![1; 32]),
+            entry("item", Some("i1"), vec![1; 31]),
+        ] {
+            assert!(wrap_grant_xwing_impl(&[7; 32], &pk, "t", &[bad]).is_err());
+        }
+        assert!(wrap_grant_xwing_impl(&[7; 32], &pk, "", &[]).is_err());
+
+        // One sub-key under the wrong label fails the whole unwrap.
+        let mut swapped = opened.clone();
+        swapped[1].item_id = Some("i2".into());
+        assert!(unwrap_grant_xwing_impl(&master, &ct, &wk, "t", &swapped).is_err());
     }
 }

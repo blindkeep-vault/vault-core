@@ -26,6 +26,26 @@ const wrapped = Uint8Array.from(get(wrap, "wrapped_key"));
 const back = w.unwrap_key_xwing(masterKey, kemCt, wrapped, ...ctx);
 if (hex(back) !== hex(itemKey)) throw new Error("wasm round trip failed");
 
+// A collection grant: the collection key as the main key, and one item's
+// key and file key as sub-keys, under one encapsulation.
+const groupId = "7a2b3c4d-0000-4000-8000-000000000002";
+const itemId = "8b3c4d5e-0000-4000-8000-000000000003";
+const groupKey = new Uint8Array(32).fill(0x51);
+const subs = [
+  { label: "item", item_id: itemId, key: Array.from(new Uint8Array(32).fill(0x52)) },
+  { label: "item-file", item_id: itemId, key: Array.from(new Uint8Array(32).fill(0x53)) },
+];
+const g = w.wrap_grant_xwing(groupKey, pk, groupId, subs);
+const gCt = Uint8Array.from(get(g, "kem_ciphertext"));
+const gWk = Uint8Array.from(get(g, "wrapped_key"));
+const gSubs = get(g, "sub_keys").map((k) => Uint8Array.from(k));
+const opened = w.unwrap_grant_xwing(masterKey, gCt, gWk, groupId,
+  subs.map((s, i) => ({ ...s, key: Array.from(gSubs[i]) })));
+if (hex(get(opened, "main_key")) !== hex(groupKey)) throw new Error("wasm grant round trip failed");
+get(opened, "sub_keys").forEach((k, i) => {
+  if (hex(k) !== hex(subs[i].key)) throw new Error(`wasm sub-key ${i} round trip failed`);
+});
+
 writeFileSync(outPath, JSON.stringify({
   master_key: hex(masterKey),
   item_key: hex(itemKey),
@@ -34,4 +54,16 @@ writeFileSync(outPath, JSON.stringify({
   public_key: hex(pk),
   kem_ciphertext: hex(kemCt),
   wrapped_key: hex(wrapped),
+  grant: {
+    target_id: groupId,
+    main_key: hex(groupKey),
+    kem_ciphertext: hex(gCt),
+    wrapped_key: hex(gWk),
+    sub_keys: subs.map((s, i) => ({
+      label: s.label,
+      item_id: s.item_id,
+      key: hex(s.key),
+      wrapped: hex(gSubs[i]),
+    })),
+  },
 }, null, 2) + "\n");
