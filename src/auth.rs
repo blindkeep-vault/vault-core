@@ -73,6 +73,12 @@ pub struct Claims {
     /// snapshot, so a stale role won't grant elevated access either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_role: Option<String>,
+    /// Unix time of the session's last passkey step-up (#44), set only by
+    /// `POST /auth/step-up/finish`. Grants with `policy.mfa_required` accept
+    /// the session while this is recent. Every other issuer leaves it
+    /// `None`, and `POST /auth/refresh` never carries it forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_at: Option<usize>,
 }
 
 pub fn encode_jwt(
@@ -112,6 +118,7 @@ pub fn encode_jwt_full(
         event_log_write: None,
         active_org_id: None,
         org_role: None,
+        mfa_at: None,
     };
 
     encode(
@@ -154,6 +161,7 @@ pub fn encode_jwt_limited(
         event_log_write: None,
         active_org_id: None,
         org_role: None,
+        mfa_at: None,
     };
 
     encode(
@@ -209,11 +217,31 @@ pub fn encode_jwt_with_org(
         event_log_write: None,
         active_org_id,
         org_role,
+        mfa_at: None,
     };
 
     encode(
         &Header::default(),
         &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+}
+
+/// Re-sign `claims` with `mfa_at` set: the token a passkey step-up returns
+/// (#44). Everything else is copied, including `iat` and `exp`, so a step-up
+/// neither extends the session nor escapes a revocation that covers it.
+pub fn encode_jwt_step_up(
+    claims: &Claims,
+    mfa_at: usize,
+    secret: &str,
+) -> Result<String, jsonwebtoken::errors::Error> {
+    let stepped_up = Claims {
+        mfa_at: Some(mfa_at),
+        ..claims.clone()
+    };
+    encode(
+        &Header::default(),
+        &stepped_up,
         &EncodingKey::from_secret(secret.as_bytes()),
     )
 }
@@ -295,6 +323,7 @@ pub fn encode_jwt_api_key_with_org(
         event_log_write,
         active_org_id,
         org_role,
+        mfa_at: None,
     };
 
     encode(
@@ -376,6 +405,33 @@ pub fn check_event_log_read_allowed(claims: &Claims, log_id: Uuid) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn step_up_sets_mfa_at_and_keeps_the_rest() {
+        let secret = "step-up-test-secret";
+        let org = Uuid::new_v4();
+        let token = encode_jwt_with_org(
+            Uuid::new_v4(),
+            "a@example.com",
+            true,
+            false,
+            Some(org),
+            Some("member".into()),
+            secret,
+        )
+        .unwrap();
+        let before = decode_jwt(&token, secret).unwrap();
+        assert_eq!(before.mfa_at, None);
+
+        let stepped = encode_jwt_step_up(&before, 1_700_000_000, secret).unwrap();
+        let after = decode_jwt(&stepped, secret).unwrap();
+        assert_eq!(after.mfa_at, Some(1_700_000_000));
+        assert_eq!(after.sub, before.sub);
+        assert_eq!(after.iat, before.iat);
+        assert_eq!(after.exp, before.exp);
+        assert_eq!(after.active_org_id, Some(org));
+        assert_eq!(after.org_role.as_deref(), Some("member"));
+    }
+
     use super::*;
     use crate::types::OrgRole;
 
@@ -474,6 +530,7 @@ mod tests {
             event_log_write: None,
             active_org_id: None,
             org_role: None,
+            mfa_at: None,
         };
         let token = encode(
             &Header::default(),

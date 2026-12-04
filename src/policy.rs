@@ -34,6 +34,16 @@ pub struct Policy {
     /// retrieval succeeded but was never attested.
     #[serde(default, skip_serializing_if = "is_false")]
     pub notarize_on_use: bool,
+    /// Require a fresh second factor for every retrieval through
+    /// `POST /grants/:id/access` and `GET /grants/:id/blob` (#44). The
+    /// grantee proves it with a passkey step-up (`POST /auth/step-up/*`),
+    /// which stamps `mfa_at` into their session token; the server accepts it
+    /// for `MFA_FRESHNESS_SECS`. Satisfies the classification rule for
+    /// Confidential and Restricted items in place of `one_shot`. Only valid
+    /// on item and collection grants to a registered recipient: link-secret
+    /// previews have no session to step up.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mfa_required: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -55,6 +65,7 @@ impl Default for Policy {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         }
     }
 }
@@ -223,8 +234,10 @@ pub mod classification {
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(deny_unknown_fields)]
     pub struct ClassificationPolicy {
-        /// Whether a grant for an item at each classification level must set
-        /// `policy.one_shot`. Indexed by [`index`].
+        /// Whether a grant for an item at each classification level must be
+        /// protected: set `policy.one_shot` or `policy.mfa_required`. The
+        /// name predates MFA-gated retrieval (#44) and stays for config
+        /// compatibility. Indexed by [`index`].
         pub requires_one_shot: [bool; 4],
     }
 
@@ -248,13 +261,14 @@ pub mod classification {
         }
 
         /// Whether a direct grant for an item of this classification must be
-        /// created with `one_shot` (or, once implemented, MFA-gated retrieval).
+        /// protected: created with `one_shot` or `mfa_required`.
         pub fn requires_protected_grant(&self, c: Classification) -> bool {
             self.requires_one_shot[index(c)]
         }
 
         /// Enforce the grant rule: if the item's classification requires a
-        /// protected grant, the policy must set `one_shot`. Returns
+        /// protected grant, the policy must set `one_shot` or `mfa_required`
+        /// (#44). Returns
         /// [`ApiError::PolicyDenied`] otherwise. Classifications whose
         /// `requires_one_shot` entry is `false` pass through unchanged.
         ///
@@ -266,9 +280,9 @@ pub mod classification {
             c: Classification,
             policy: &Policy,
         ) -> Result<(), ApiError> {
-            if self.requires_protected_grant(c) && !policy.one_shot {
+            if self.requires_protected_grant(c) && !policy.one_shot && !policy.mfa_required {
                 return Err(ApiError::PolicyDenied(format!(
-                    "grants for {} items must set one_shot",
+                    "grants for {} items must set one_shot or mfa_required",
                     c.as_str()
                 )));
             }
@@ -354,6 +368,7 @@ mod tests {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
         assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 100, None, "download", None));
@@ -370,6 +385,7 @@ mod tests {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
     }
@@ -385,6 +401,7 @@ mod tests {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(OffsetDateTime::now_utc(), 2, None, "view", None));
         assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 3, None, "view", None));
@@ -401,6 +418,7 @@ mod tests {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "download", None));
     }
@@ -417,6 +435,7 @@ mod tests {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         // 1 hour since first access, TTL is 30 min → denied
         assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, Some(first), "view", None));
@@ -433,6 +452,7 @@ mod tests {
             ip_allowlist: Some(vec!["10.0.0.1".into(), "192.168.1.100".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -461,6 +481,7 @@ mod tests {
             ip_allowlist: Some(vec!["10.0.0.1".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(!policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -482,6 +503,7 @@ mod tests {
             ip_allowlist: Some(vec!["10.0.0.1".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(!policy.is_access_allowed(OffsetDateTime::now_utc(), 0, None, "view", None));
     }
@@ -497,6 +519,7 @@ mod tests {
             ip_allowlist: None,
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -519,6 +542,7 @@ mod tests {
             ip_allowlist: Some(vec!["10.0.0.0/24".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -561,6 +585,7 @@ mod tests {
             ip_allowlist: Some(vec!["10.0.0.0/8".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -589,6 +614,7 @@ mod tests {
             ip_allowlist: Some(vec!["fd00::/16".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -625,6 +651,7 @@ mod tests {
         let policy = Policy {
             one_shot: true,
             notarize_on_use: true,
+            mfa_required: false,
             ..Default::default()
         };
         let json = serde_json::to_string(&policy).unwrap();
@@ -654,6 +681,7 @@ mod tests {
             ip_allowlist: Some(vec!["192.168.1.50".into(), "10.0.0.0/24".into()]),
             one_shot: false,
             notarize_on_use: false,
+            mfa_required: false,
         };
         assert!(policy.is_access_allowed(
             OffsetDateTime::now_utc(),
@@ -749,6 +777,46 @@ mod tests {
                     .enforce_grant_policy(c, &policy_with_one_shot(true))
                     .is_ok());
             }
+        }
+
+        /// #44: `mfa_required` protects a grant as well as `one_shot` does,
+        /// and setting both is fine.
+        #[test]
+        fn enforce_grant_accepts_mfa_required_in_place_of_one_shot() {
+            let p = ClassificationPolicy::default();
+            for c in [
+                Classification::Public,
+                Classification::Standard,
+                Classification::Confidential,
+                Classification::Restricted,
+            ] {
+                for (one_shot, mfa_required) in [(false, true), (true, true)] {
+                    let policy = Policy {
+                        one_shot,
+                        mfa_required,
+                        ..Policy::default()
+                    };
+                    assert!(
+                        p.enforce_grant_policy(c, &policy).is_ok(),
+                        "{} with one_shot={one_shot} mfa_required={mfa_required}",
+                        c.as_str()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn mfa_required_round_trips_and_is_omitted_when_false() {
+            let on: Policy = serde_json::from_str(r#"{"mfa_required":true}"#).unwrap();
+            assert!(on.mfa_required);
+            assert!(serde_json::to_string(&on)
+                .unwrap()
+                .contains("\"mfa_required\":true"));
+            let off: Policy = serde_json::from_str("{}").unwrap();
+            assert!(!off.mfa_required);
+            assert!(!serde_json::to_string(&off)
+                .unwrap()
+                .contains("mfa_required"));
         }
 
         /// Acceptance from issue #43: operator override of `requires_one_shot`
