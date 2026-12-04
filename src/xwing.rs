@@ -46,6 +46,19 @@ pub const XWING_PUBLIC_KEY_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
 pub const XWING_CIPHERTEXT_LEN: usize = x_wing::CIPHERTEXT_SIZE;
 /// X-Wing seed (decapsulation key) size in bytes.
 pub const XWING_SEED_LEN: usize = x_wing::DECAPSULATION_KEY_SIZE;
+/// Size of [`XWingWrapped::wrapped_key`] for a 32-byte key:
+/// nonce(24) || 0x01 || ciphertext(32) || tag(16).
+pub const XWING_WRAPPED_KEY_LEN: usize = NONCE_LEN + 1 + KEY_LEN + 16;
+/// Size of an inbox upload's X-Wing `wrapped_key`, which carries the KEM
+/// ciphertext in front of the wrapped key: 1,193 bytes.
+pub const XWING_INBOX_WRAPPED_KEY_LEN: usize = XWING_CIPHERTEXT_LEN + XWING_WRAPPED_KEY_LEN;
+
+/// Whether `bytes` is a well-formed X-Wing public key: the right length, and
+/// an ML-KEM-768 part whose coefficients are reduced mod q. The server checks
+/// this before storing a key it will hand to senders.
+pub fn is_valid_public_key(bytes: &[u8]) -> bool {
+    EncapsulationKey::new_from_slice(bytes).is_ok()
+}
 
 /// HKDF info for the seed. Rotating the X-Wing key means a new label, not a
 /// new master key.
@@ -279,6 +292,8 @@ mod tests {
         assert_eq!(w.kem_ciphertext.len(), XWING_CIPHERTEXT_LEN);
         // nonce(24) || version(1) || key(32) || tag(16)
         assert_eq!(w.wrapped_key.len(), 73);
+        assert_eq!(w.wrapped_key.len(), XWING_WRAPPED_KEY_LEN);
+        assert_eq!(XWING_INBOX_WRAPPED_KEY_LEN, 1193);
         let key = unwrap_key_xwing(&seed, &w.kem_ciphertext, &w.wrapped_key, GRANT).unwrap();
         assert_eq!(*key, ITEM_KEY);
     }
@@ -416,6 +431,19 @@ mod tests {
     fn alg_name_matches_recipient_algorithm() {
         let tag = serde_json::to_string(&crate::envelope::RecipientAlgorithm::XWing06).unwrap();
         assert_eq!(tag, format!("\"{XWING_ALG}\""));
+    }
+
+    #[test]
+    fn public_key_validation() {
+        let (_, pk) = xwing_keypair_from_master_key(&master(0x01)).unwrap();
+        assert!(is_valid_public_key(&pk));
+        assert!(!is_valid_public_key(&pk[..1215]));
+        assert!(!is_valid_public_key(&[]));
+        // An ML-KEM coefficient of 0xFFF is not reduced mod q = 3329.
+        let mut bad = pk.clone();
+        bad[0] = 0xFF;
+        bad[1] |= 0x0F;
+        assert!(!is_valid_public_key(&bad));
     }
 
     #[test]

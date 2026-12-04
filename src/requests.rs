@@ -159,6 +159,10 @@ pub struct CreateGrantRequest {
     /// tombstones with the engagement.
     #[serde(default)]
     pub scope_tag: Option<String>,
+    /// Key-wrapping algorithm of `wrapped_key` and `ephemeral_pubkey`
+    /// (#299): `"x25519"` or `"xwing-06"`. Absent means `"x25519"`.
+    #[serde(default)]
+    pub wrap_alg: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +289,10 @@ pub struct PublicKeyQuery {
 #[derive(Debug, Serialize)]
 pub struct PublicKeyResponse {
     pub public_key: Vec<u8>,
+    /// The user's X-Wing public key (#299), once their client has published
+    /// one. Absent until then; a sender wraps to `public_key` instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xwing_public_key: Option<Vec<u8>>,
 }
 
 // --- Decisions (issue #5) ---
