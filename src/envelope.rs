@@ -18,6 +18,11 @@ pub enum RecipientAlgorithm {
     /// RSAES-OAEP-SHA-256 to a KMS-held key (SPECIFICATION.md §7.5.1).
     #[serde(rename = "rsa-oaep-kms")]
     RsaOaepKms,
+    /// X-Wing (ML-KEM-768 + X25519), draft 06, bound to a context
+    /// (SPECIFICATION.md §7.10). Stored in the `wrap_alg` column of grants,
+    /// wills and inbox items, which hold their wrap without an envelope.
+    #[serde(rename = "xwing-06")]
+    XWing06,
 }
 
 /// Encrypted envelope format (compatible with web UI).
@@ -236,6 +241,12 @@ mod tests {
         assert_eq!(parsed, RecipientAlgorithm::RsaOaepKms);
         assert!(serde_json::from_str::<RecipientAlgorithm>(r#""rsa-oaep""#).is_err());
         assert_eq!(RecipientAlgorithm::default(), RecipientAlgorithm::X25519);
+        assert_eq!(
+            serde_json::to_string(&RecipientAlgorithm::XWing06).unwrap(),
+            r#""xwing-06""#
+        );
+        let parsed: RecipientAlgorithm = serde_json::from_str(r#""xwing-06""#).unwrap();
+        assert_eq!(parsed, RecipientAlgorithm::XWing06);
     }
 
     use super::*;

@@ -232,6 +232,69 @@ pub fn unwrap_grant_key_impl(
 }
 
 // ---------------------------------------------------------------------------
+// X-Wing key wrapping (#299, SPECIFICATION.md §7.10)
+// ---------------------------------------------------------------------------
+
+/// Parse a wrap context from its kind (`grant`, `will` or `inbox`) and the ID
+/// it binds to.
+#[cfg(feature = "xwing")]
+fn xwing_context<'a>(kind: &str, id: &'a str) -> Result<crate::xwing::WrapContext<'a>, String> {
+    use crate::xwing::WrapContext;
+    if id.is_empty() {
+        return Err("context id must not be empty".into());
+    }
+    match kind {
+        "grant" => Ok(WrapContext::Grant { target_id: id }),
+        "will" => Ok(WrapContext::Will { user_id: id }),
+        "inbox" => Ok(WrapContext::Inbox { inbox_id: id }),
+        _ => Err(format!("unknown X-Wing context kind: {kind}")),
+    }
+}
+
+/// The X-Wing public key a master key's owner publishes, 1,216 bytes.
+#[cfg(feature = "xwing")]
+pub fn xwing_public_key_impl(master_key: &[u8]) -> Result<Vec<u8>, String> {
+    let mk = mk_from_bytes(master_key)?;
+    crate::xwing::xwing_keypair_from_master_key(&mk)
+        .map(|(_, pk)| pk)
+        .map_err(|e| e.to_string())
+}
+
+/// Wrap an item key to an X-Wing public key. Returns
+/// (kem_ciphertext, wrapped_key).
+#[cfg(feature = "xwing")]
+pub fn wrap_key_xwing_impl(
+    item_key: &[u8],
+    recipient_pubkey: &[u8],
+    context_kind: &str,
+    context_id: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let ik = Zeroizing::new(bytes_to_key32(item_key, "item key")?);
+    let ctx = xwing_context(context_kind, context_id)?;
+    crate::xwing::wrap_key_xwing(&ik, recipient_pubkey, ctx)
+        .map(|w| (w.kem_ciphertext, w.wrapped_key))
+        .map_err(|e| e.to_string())
+}
+
+/// Unwrap an X-Wing wrapped item key with the recipient's master key, from
+/// which the X-Wing seed is derived.
+#[cfg(feature = "xwing")]
+pub fn unwrap_key_xwing_impl(
+    master_key: &[u8],
+    kem_ciphertext: &[u8],
+    wrapped_key: &[u8],
+    context_kind: &str,
+    context_id: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mk = mk_from_bytes(master_key)?;
+    let ctx = xwing_context(context_kind, context_id)?;
+    let seed = crate::xwing::xwing_seed_from_master_key(&mk).map_err(|e| e.to_string())?;
+    crate::xwing::unwrap_key_xwing(&seed, kem_ciphertext, wrapped_key, ctx)
+        .map(|k| Zeroizing::new(k.to_vec()))
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Symmetric key wrapping
 // ---------------------------------------------------------------------------
 

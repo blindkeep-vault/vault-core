@@ -27,6 +27,8 @@ pub mod timestamp;
 pub mod types;
 pub mod unlock;
 pub mod util;
+#[cfg(feature = "xwing")]
+pub mod xwing;
 
 pub use crypto::{
     decrypt_item, decrypt_private_key, derive_master_key, unwrap_grant_key, unwrap_key,

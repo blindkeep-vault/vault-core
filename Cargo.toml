@@ -15,7 +15,9 @@ aes-gcm = "0.10"
 base64 = "0.22"
 bip39 = { version = "2", optional = true }
 chacha20poly1305 = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+# Without default features: the precomputed basepoint tables are opt-in through
+# the `precomputed-tables` feature below, so vault-wasm can leave them out.
+x25519-dalek = { version = "2", default-features = false, features = ["alloc", "zeroize", "static_secrets"] }
 argon2 = "0.5"
 hex = { version = "0.4", optional = true }
 hkdf = "0.12"
@@ -30,17 +32,29 @@ thiserror = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 # Without its `serde` feature: see src/timestamp.rs.
 time = { version = "0.3", features = ["formatting", "parsing"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize", "rand_core"] }
 # RSA-OAEP recipient (#297). Encryption only; see src/rsa_oaep.rs and the
 # RUSTSEC-2023-0071 entry in deny.toml.
 rsa = { version = "0.9", optional = true, default-features = false, features = ["std", "u64_digit", "sha2"] }
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"], optional = true }
+# X-Wing hybrid KEM, draft 06 (#299, src/xwing.rs). `hazmat` exposes
+# encapsulation with caller-supplied randomness, which we take from the same
+# `rand` 0.8 OsRng as everything else, instead of getrandom 0.4.
+x-wing = { version = "0.1.1", optional = true, default-features = false, features = ["hazmat", "zeroize"] }
 
 [features]
-default = ["drops", "server"]
+default = ["drops", "server", "precomputed-tables", "xwing"]
+# curve25519-dalek's precomputed basepoint tables: faster fixed-base scalar
+# multiplication (key generation, signing). In vault-wasm they cost 32 KB raw
+# and 36 KB gzipped, and save under a millisecond per key generation, so
+# native builds keep them through `default`. vault-wasm turns default features
+# off and goes without, to keep the module small (#299, doc/XWING_PLAN.md Phase 0).
+precomputed-tables = ["x25519-dalek/precomputed-tables", "ed25519-dalek/fast"]
 client = ["dep:hex"]
 drops = ["dep:bip39", "dep:hex", "dep:hmac", "dep:pbkdf2"]
 server = ["dep:jsonwebtoken"]
 # RSA-OAEP recipient variant (`rsa-oaep-kms`). Off by default so crates that
 # don't need it don't pull in `rsa` and its advisory.
 rsa-oaep = ["dep:rsa"]
+# X-Wing recipient (`xwing-06`). On by default; vault-wasm enables it by name.
+xwing = ["dep:x-wing"]
